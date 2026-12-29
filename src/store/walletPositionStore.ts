@@ -23,14 +23,21 @@ export class WalletPositionStore {
       );
       CREATE INDEX IF NOT EXISTS idx_wallet_positions_at ON wallet_positions(at);
     `);
+    const columns = db.prepare(`PRAGMA table_info(wallet_positions)`).all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === "in_pool")) {
+      db.exec(`ALTER TABLE wallet_positions ADD COLUMN in_pool INTEGER NOT NULL DEFAULT 1`);
+    }
   }
 
-  /** `dex`: "" for the main dex. An empty `positions` means the wallet holds nothing; never record a failed load. */
-  record(address: string, dex: string, positions: WalletPositions, at: number): void {
+  /**
+   * `dex`: "" for the main dex. An empty `positions` means the wallet holds nothing; never record a failed load.
+   * `inPool`: false for a wallet only a caller asked about, whose snapshots are not kept past the dense window.
+   */
+  record(address: string, dex: string, positions: WalletPositions, at: number, inPool = true): void {
     const gross = Object.values(positions).reduce((sum, p) => sum + p.ntlUsd, 0);
     this.db
-      .prepare(`INSERT OR REPLACE INTO wallet_positions (address, dex, at, gross_usd, positions) VALUES (?, ?, ?, ?, ?)`)
-      .run(address, dex, at, gross, JSON.stringify(positions));
+      .prepare(`INSERT OR REPLACE INTO wallet_positions (address, dex, at, gross_usd, positions, in_pool) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(address, dex, at, gross, JSON.stringify(positions), inPool ? 1 : 0);
   }
 
   nearest(address: string, dex: string, targetAt: number, toleranceMs: number): { at: number; positions: WalletPositions } | undefined {
@@ -56,9 +63,9 @@ export class WalletPositionStore {
     return new Map(rows.map((r) => [r.address, r.peak]));
   }
 
-  /** Thin snapshots past the dense window to the first of each UTC day, and drop those past retention. */
+  /** Past the dense window: thin the pool's snapshots to the first of each UTC day, drop callers' ones and those past retention. */
   prune(now: number): void {
-    this.db.prepare(`DELETE FROM wallet_positions WHERE at < ?`).run(now - KEEP_MS);
+    this.db.prepare(`DELETE FROM wallet_positions WHERE at < ? OR (in_pool = 0 AND at < ?)`).run(now - KEEP_MS, now - DENSE_MS);
     this.db
       .prepare(
         `DELETE FROM wallet_positions WHERE at < ? AND EXISTS (

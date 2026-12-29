@@ -77,6 +77,8 @@ export interface ProPurchasePlan {
 
 const DAY_MS = 86_400_000;
 
+const INVALID_KEY = "the API key you sent is not valid (mistyped, replaced or revoked).";
+
 const DEFAULT_TRIAL_CALLS = 5;
 
 function trialCallsFromEnv(): number {
@@ -209,7 +211,17 @@ export class BillingService {
     return async (toolName, opts = {}) => {
       const payment = opts.payment !== undefined ? opts.payment : auth.xPayment;
       // A purchase is paid for over x402, whatever keys or quota the caller holds.
-      if (opts.priceUsdc !== undefined) return this.purchaseCharge(payment, toolName, opts.priceUsdc);
+      if (opts.priceUsdc !== undefined) {
+        // Before any invoice: a mistyped key would otherwise be sold a new one instead of being renewed.
+        if (auth.apiKey && this.subjectFor(auth) === "anon") {
+          const nextStep = "check the key to renew it, or retry without a key to buy a new one";
+          throw new ToolError("auth_required", `${toolName}: ${INVALID_KEY} Nothing was charged. Next step: ${nextStep}.`, {
+            reason: "invalid_api_key",
+            nextStep,
+          });
+        }
+        return this.purchaseCharge(payment, toolName, opts.priceUsdc);
+      }
 
       // A payment that was sent decides the call: quietly using the key or a
       // trial instead would hide from the payer that it was refused.
@@ -256,7 +268,7 @@ export class BillingService {
             problem,
           );
         case "invalid_api_key":
-          throw this.refusal(toolName, "the API key you sent is not valid (mistyped, replaced or revoked).", `check the key, or ${FREE_KEY_STEP}`, problem);
+          throw this.refusal(toolName, INVALID_KEY, `check the key, or ${FREE_KEY_STEP}`, problem);
         default:
           throw this.refusal(
             toolName,

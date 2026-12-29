@@ -30,13 +30,13 @@ async function main(): Promise<void> {
 
   const server = buildServer(core, { tiers, mode: "stdio", subject: "local", trading, execution });
 
-  // Keeps the pool of whale candidates current (no-op unless HL_LEADERBOARD_URL is set).
-  const poolReady = new CohortRefresher(config, core.store.cohort).start();
-
-  // Standing-alert engine (evaluates local alerts + builds the track record).
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
-  // Position snapshots every 15 minutes, and the cohort ranked from them.
-  new WhaleTracker(cohortCtx).start(poolReady);
+  // Keeps the pool of whale candidates current (no-op unless HL_LEADERBOARD_URL is set).
+  const whaleTracker = new WhaleTracker(cohortCtx);
+  const poolReady = new CohortRefresher(config, core.store.cohort).start(() => void whaleTracker.poolLoaded());
+  // Periodic position snapshots, and the cohort ranked from them.
+  whaleTracker.start(poolReady);
+  // Standing-alert engine (evaluates local alerts + builds the track record).
   new AlertEngine(core.hl, core.store, core.signer, cohortCtx).start();
 
   // Daily score sample for the local calibration record. The first pass is

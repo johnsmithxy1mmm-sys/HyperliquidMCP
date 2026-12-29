@@ -55,6 +55,11 @@ export function pnlOverWindow(history: Array<[number, string]>, from: number, to
   return start === null || end === null ? null : end - start;
 }
 
+/** Last value of a period's cumulative PnL history; NaN when there is none. */
+export function latestPnl(period: { pnlHistory: Array<[number, string]> } | undefined): number {
+  return Number(period?.pnlHistory.at(-1)?.[1]);
+}
+
 /** Fractional ranks with ties averaged (required for a correct Spearman). */
 export function rankWithTies(xs: number[]): number[] {
   const idx = xs.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);

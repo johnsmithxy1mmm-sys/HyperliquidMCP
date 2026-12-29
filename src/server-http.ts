@@ -69,14 +69,13 @@ async function main(): Promise<void> {
   const core = new Core(config);
   const billing = new BillingService(config);
 
+  const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
   // Keeps the pool of whale candidates current without manual curation (no-op unless
   // HL_LEADERBOARD_URL is set).
-  const poolReady = new CohortRefresher(config, core.store.cohort).start();
-
-  // Standing-alert engine: evaluates alerts server-side and builds the track record.
-  const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
-  // Position snapshots every 15 minutes, and the cohort ranked from them.
-  new WhaleTracker(cohortCtx).start(poolReady);
+  const whaleTracker = new WhaleTracker(cohortCtx);
+  const poolReady = new CohortRefresher(config, core.store.cohort).start(() => void whaleTracker.poolLoaded());
+  // Periodic position snapshots, and the cohort ranked from them.
+  whaleTracker.start(poolReady);
   // Telegram delivery is optional: without a token the server behaves as before.
   const telegram = config.telegram.botToken
     ? new TelegramBot(config.telegram.botToken, new TelegramStore(getDb(config.dbPath)), {
@@ -89,6 +88,7 @@ async function main(): Promise<void> {
   // Webhooks need no setup: a key only gets POSTs after setting a vetted https URL.
   const webhooks = new WebhookSender(new WebhookStore(getDb(config.dbPath)));
 
+  // Standing-alert engine: evaluates alerts server-side and builds the track record.
   const engine = new AlertEngine(core.hl, core.store, core.signer, cohortCtx, (subject, message, payload) => {
     if (telegram) void telegram.notify(subject, message);
     void webhooks.notify(subject, payload);

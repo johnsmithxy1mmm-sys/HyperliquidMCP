@@ -32,40 +32,81 @@ export function envNum(name: string, def: number): number {
   return Number.isFinite(v) && v > 0 ? v : def;
 }
 
+/** HL_WHALE_SNAPSHOT_MIN. At most an hour apart: a 1h change needs a snapshot about that old. */
+export function snapshotPeriodMin(): number {
+  return Math.min(60, Math.max(5, envNum("HL_WHALE_SNAPSHOT_MIN", 15)));
+}
+
+/** The leaderboard is about 40 MB: far more than HL_REQUEST_TIMEOUT_MS allows for. */
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+/** After a failure, doubling up to the cap. Without a first download there is no cohort at all, so not an hour. */
+const RETRY_MS = 2 * 60_000;
+const MAX_RETRY_MS = 15 * 60_000;
+/** Failures in a row after which waiting for the leaderboard stops making sense. */
+const DOWN_AFTER_FAILURES = 3;
+
 export class CohortRefresher {
   private timer: NodeJS.Timeout | undefined;
+  private started = false;
   private running = false;
+  private failures = 0;
+  private onLateLoad: (() => void) | undefined;
 
   constructor(
     private readonly config: Config,
     private readonly store: CohortStore,
+    private readonly retryMs = RETRY_MS,
   ) {}
 
-  /** Start periodic refresh; resolves after the first one. No-op when no leaderboard URL is configured. */
-  async start(): Promise<void> {
-    if (this.timer || !this.config.leaderboardUrl) return;
+  /**
+   * Start periodic refresh; resolves after the first attempt. `onLateLoad` runs when that one failed and a
+   * retry has loaded the leaderboard. No-op when no leaderboard URL is configured.
+   */
+  async start(onLateLoad?: () => void): Promise<void> {
+    if (this.started || !this.config.leaderboardUrl) return;
+    this.started = true;
     // Hourly by default: the leaderboard moves slowly and the endpoint is
     // unofficial — no reason to hammer it.
     const periodMs = Math.max(15 * 60_000, envNum("HL_COHORT_REFRESH_MIN", 60) * 60_000);
-    this.timer = setInterval(() => void this.refresh(), periodMs);
-    this.timer.unref?.();
     log.info("cohort refresher started", { periodMs, url: this.config.leaderboardUrl });
-    await this.refresh();
+    if (!(await this.cycle(periodMs))) this.onLateLoad = onLateLoad;
+  }
+
+  /** Refresh, then schedule the next one: a period away, or soon after a failure. */
+  private async cycle(periodMs: number): Promise<boolean> {
+    const loaded = (await this.refresh()) > 0;
+    if (this.started) {
+      this.timer = setTimeout(() => void this.cycle(periodMs), loaded ? periodMs : Math.min(MAX_RETRY_MS, this.retryMs * 2 ** (this.failures - 1)));
+      this.timer.unref?.();
+    }
+    if (loaded) {
+      this.onLateLoad?.();
+      this.onLateLoad = undefined;
+    }
+    return loaded;
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
+    this.started = false;
+    clearTimeout(this.timer);
   }
 
   /** One refresh pass. Returns how many wallets were stored (0 on failure). */
   async refresh(): Promise<number> {
     if (this.running || !this.config.leaderboardUrl) return 0;
     this.running = true;
+    const stored = await this.download(this.config.leaderboardUrl);
+    this.running = false;
+    this.failures = stored > 0 ? 0 : this.failures + 1;
+    this.store.leaderboardDown = this.failures >= DOWN_AFTER_FAILURES;
+    return stored;
+  }
+
+  private async download(url: string): Promise<number> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
     try {
-      const res = await fetch(this.config.leaderboardUrl, {
+      const res = await fetch(url, {
         signal: controller.signal,
         headers: { accept: "application/json" },
       });
@@ -103,7 +144,6 @@ export class CohortRefresher {
       return 0;
     } finally {
       clearTimeout(timer);
-      this.running = false;
     }
   }
 }

@@ -329,6 +329,30 @@ test("hl_buy_pro is bought through _meta, and still through the v1 header", asyn
   });
 });
 
+test("hl_buy_pro with a wrong key is refused before any invoice or payment; an expired Pro key is still renewed", async () => {
+  await withFacilitator(async (calls) => {
+    const payment = v2(authorization("29000000"), { ...ACCEPTED, amount: "29000000" });
+    const wrong = await clientFor(buyPro, { apiKey: "hs_pro_mistyped" });
+    const viaHeader = await clientFor(buyPro, { apiKey: "hs_pro_mistyped", xPayment: v1Header(authorization("29000000")) });
+
+    for (const refused of [await wrong(), await wrong(payment), await viaHeader()]) {
+      assert.equal(refused.isError, true);
+      assert.equal(refused.structuredContent.reason, "invalid_api_key");
+      assert.equal(refused.structuredContent.accepts, undefined);
+      assert.equal(refused.structuredContent.x402, undefined);
+      assert.match(refused.structuredContent.message, /not valid/);
+    }
+    assert.deepEqual([calls.verify.length, calls.settle.length], [0, 0]);
+
+    const { rawKey } = new BillingService(config).issueFreeKey("buy-pro-expired");
+    getDb(dbPath)
+      .prepare(`UPDATE api_keys SET tier='pro', label='pro-x402', expires_at=? WHERE key_hash = (SELECT key_hash FROM free_key_grants WHERE fingerprint=?)`)
+      .run(Date.now() - 1000, "buy-pro-expired");
+    const renewed = await (await clientFor(buyPro, { apiKey: rawKey }))(payment);
+    assert.equal(renewed.structuredContent.renewed, true, "the refused payment was not used up either");
+  });
+});
+
 test("the payment script pays over v2 while trial calls remain, and does not take an unpaid answer for success", async () => {
   const cfg = { ...config, x402: { ...config.x402, network: "base-sepolia" } } as Config;
   const seen: any[] = [];

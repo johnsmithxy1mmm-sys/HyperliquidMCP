@@ -104,12 +104,17 @@ fly volumes create hypersignal_data --size 1 --region iad
 fly secrets set \
   HYPERSIGNAL_PRO_KEYS="проkey1,проkey2" \
   HYPERSIGNAL_FREE_KEYS="демоkey1" \
-  HL_WHALE_ADDRESSES="0xКит1,0xКит2,0xКит3" \
+  HL_LEADERBOARD_URL="URL_таблицы_лидеров" \
   HL_BUILDER_ADDRESS="0xВашBuilderАдрес"
 ```
-> `HL_WHALE_ADDRESSES` **важно**: без когорты whale-инструменты потребуют,
-> чтобы клиент передавал `cohort` сам. Заполните 20–100 адресов топ-трейдеров
-> (можно собрать с публичного leaderboard Hyperliquid).
+> `HL_LEADERBOARD_URL` **важно**: с ним сервер сам отбирает китов — 60 кошельков
+> с самыми большими открытыми позициями за 24 часа из ~300 кандидатов таблицы
+> лидеров, пересчёт раз в час. Это JSON, из которого берёт данные страница
+> leaderboard Hyperliquid; адрес неофициальный и может измениться. Первые минуты
+> после запуска whale-инструменты отвечают `cohort_collecting`: отбор собирается.
+> `HL_WHALE_ADDRESSES="0xКит1,0xКит2"` (необязательно) добавляет своих кандидатов
+> и заменяет таблицу, если её адрес не задан. Без обоих whale-инструменты
+> потребуют, чтобы клиент передавал `cohort` сам.
 
 ### Шаг 6. Деплой и проверка
 ```bash

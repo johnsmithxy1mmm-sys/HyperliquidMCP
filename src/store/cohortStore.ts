@@ -19,6 +19,9 @@ export interface CohortSnapshot {
 }
 
 export class CohortStore {
+  /** The refresher keeps failing, so a stale cohort is all there is. Kept in memory: a restart tries again first. */
+  leaderboardDown = false;
+
   constructor(private readonly db: Database.Database) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS whale_cohort (

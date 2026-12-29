@@ -17,8 +17,10 @@
  *   - Never throws. A failed sample is a missed data point, not an outage.
  */
 import type { ToolContext } from "../tools/registry.js";
-import { resolveCohort } from "../hl/cohort.js";
+import { COHORT_COLLECTING, resolveCohort } from "../hl/cohort.js";
+import { ToolError } from "../core/errors.js";
 import { analyzeCohort } from "./analyze.js";
+import { latestPnl } from "./calibration.js";
 import { scoreTrader } from "./score.js";
 import { SCORE_HORIZON_DAYS } from "../store/scoreStore.js";
 import { log } from "../logger.js";
@@ -34,8 +36,10 @@ function envFlag(name: string, def: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(raw);
 }
 
-/** A wallet costs up to ~125 weight (2,000 fills), so this uses under half of the default budget. */
+/** A wallet costs up to ~145 weight (2,000 fills and its PnL history), so this uses about half of the default budget. */
 const WALLET_PAUSE_MS = 15_000;
+/** After a pass refused because the first cohort is still being collected: a day is too long to wait. */
+const COLLECTING_RETRY_MS = 10 * 60_000;
 /** Lookback used to build each trader profile (matches the tool's default). */
 export const LOOKBACK_DAYS = 30;
 
@@ -55,6 +59,7 @@ export interface SampleResult {
 
 export class ScoreSampler {
   private timer: NodeJS.Timeout | undefined;
+  private firstPass: NodeJS.Timeout | undefined;
   private running = false;
 
   /** ctx needs only `config`, `hl` and `store` — the same minimal shape the alert engine uses. */
@@ -77,17 +82,27 @@ export class ScoreSampler {
     const periodMs = Math.max(3_600_000, envNum("HL_SCORE_SAMPLE_INTERVAL_HOURS", 24) * 3_600_000);
     const firstDelayMs = Math.max(60_000, envNum("HL_SCORE_SAMPLE_DELAY_SEC", 300) * 1_000);
 
-    const kick = setTimeout(() => void this.runOnce(), firstDelayMs);
-    kick.unref?.();
+    this.kick(firstDelayMs);
 
     this.timer = setInterval(() => void this.runOnce(), periodMs);
     this.timer.unref?.();
     log.info("score sampler started", { periodMs, firstDelayMs });
   }
 
+  /** The first pass, repeated until there is a cohort to sample. */
+  private kick(delayMs: number): void {
+    this.firstPass = setTimeout(() => {
+      void this.runOnce().then(({ reason }) => {
+        if (reason === COHORT_COLLECTING && this.timer) this.kick(COLLECTING_RETRY_MS);
+      });
+    }, delayMs);
+    this.firstPass.unref?.();
+  }
+
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    clearTimeout(this.firstPass);
   }
 
   /** One sampling pass. Exposed for tests and manual runs. Never throws. */
@@ -100,8 +115,8 @@ export class ScoreSampler {
       }
 
       const size = Math.max(1, Math.floor(envNum("HL_SCORE_SAMPLE_SIZE", 60)));
-      // `undefined` cohort arg => server-selected source only (auto / env /
-      // leaderboard). Passing addresses here would defeat the very rule that
+      // `undefined` cohort arg => server-selected source only (auto /
+      // env). Passing addresses here would defeat the very rule that
       // keeps the published calibration honest.
       const cohort = await resolveCohort(this.ctx, undefined, size);
       if (cohort.addresses.length === 0) {
@@ -114,12 +129,14 @@ export class ScoreSampler {
         for (const p of await analyzeCohort(this.ctx, [address], LOOKBACK_DAYS)) {
           this.ctx.store.scores.saveProfile(p, LOOKBACK_DAYS);
           const s = scoreTrader(p);
+          const allTimePnl = await this.allTimePnl(address);
           this.ctx.store.scores.record({
             address: p.address,
             score: s.score,
             accountValue: p.accountValue,
             horizonDays: SCORE_HORIZON_DAYS,
             ts: now,
+            allTimePnl,
           });
           sampled++;
         }
@@ -138,9 +155,21 @@ export class ScoreSampler {
       // shouting about on every run.
       const message = err instanceof Error ? err.message : String(err);
       log.warn("score sample failed", { err: message });
-      return { sampled: 0, skipped: true, reason: "error" };
+      const collecting = err instanceof ToolError && err.code === COHORT_COLLECTING;
+      return { sampled: 0, skipped: true, reason: collecting ? COHORT_COLLECTING : "error" };
     } finally {
       this.running = false;
+    }
+  }
+
+  /** Null when it cannot be read: the observation still counts, its outcome is just readable for less long. */
+  private async allTimePnl(address: string): Promise<number | null> {
+    try {
+      const pnl = latestPnl(new Map(await this.ctx.hl.portfolio(address)).get("perpAllTime"));
+      return Number.isFinite(pnl) ? pnl : null;
+    } catch (err) {
+      log.warn("all-time PnL not read", { address, err: String(err) });
+      return null;
     }
   }
 }

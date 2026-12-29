@@ -24,9 +24,11 @@ export interface TraderProfile {
   longShortBalance: number; // 0 = one-sided, 1 = perfectly balanced
   /** Only the latest fills of the window were available. */
   historyTruncated: boolean;
+  /** Start of the period the metrics cover. */
+  periodStart: number;
 }
 
-export function buildTraderProfile(address: string, { fills: sorted, truncated }: RecentFills, account: NormalizedAccount): TraderProfile {
+export function buildTraderProfile(address: string, { fills: sorted, truncated, coveredFrom }: RecentFills, account: NormalizedAccount): TraderProfile {
   const stats = tradeStats(closedOrders(sorted));
 
   const distinctCoins = new Set(sorted.map((f) => f.coin)).size;
@@ -54,6 +56,7 @@ export function buildTraderProfile(address: string, { fills: sorted, truncated }
     topConcentrationPct,
     longShortBalance,
     historyTruncated: truncated,
+    periodStart: coveredFrom,
   };
 }
 

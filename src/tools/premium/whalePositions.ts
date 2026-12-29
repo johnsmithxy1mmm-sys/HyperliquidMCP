@@ -17,7 +17,7 @@ export const whalePositions: ToolDef = {
     "Aggregated positioning of a whale cohort for a coin (or all coins): total long/short size & notional, " +
     "long/short wallet counts, weighted-average entry, net bias, and what the same wallets " +
     "bought (+) or sold (-) over 1h/24h: change in position size at the current price, so a price move alone is 0; coins they " +
-    "fully exited are listed with zero size. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
+    "fully exited are listed with zero size, and a null change means no wallet holding the coin has a snapshot that old. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
     coin: z.string().optional().describe("Restrict to one coin (a HIP-3 coin like 'xyz:XYZ100' reads its own dex); omit for all coins."),
@@ -56,7 +56,7 @@ export const whalePositions: ToolDef = {
     const change1h = changesSince(ctx, accounts, dex, now, 3_600_000, 1_800_000);
     const change24h = changesSince(ctx, accounts, dex, now, 86_400_000, 6 * 3_600_000);
     const snapshots = snapshotSource(cohort, dex);
-    if (snapshots === "on_call") recordOnCall(ctx, accounts, dex, now);
+    if (snapshots === "on_call") recordOnCall(ctx, cohort, accounts, dex, now);
 
     // Coins held at a baseline and by nobody now: a full exit is a change too.
     const exited = [...new Set([...change1h.flows.keys(), ...change24h.flows.keys()])].filter((coin) => !agg.has(coin));
@@ -64,14 +64,25 @@ export const whalePositions: ToolDef = {
     if (coinFilter) coins = coins.filter((c) => c.coin.toUpperCase() === coinFilter);
     coins.sort((a, b) => Math.abs(b.netNtlUsd) - Math.abs(a.netNtlUsd));
 
-    const changeOf = (comparison: typeof change1h, coin: string): number | null =>
-      comparison.walletsCompared > 0 ? round(comparison.flows.get(coin)?.flowUsd ?? 0, 2) : null;
+    const changeOf = (comparison: typeof change1h, coin: string): number | null => {
+      const flow = comparison.flows.get(coin);
+      if (flow) return round(flow.flowUsd, 2);
+      // Held now, but by no compared wallet: unknown. Held by nobody at either moment: 0.
+      return comparison.walletsCompared === 0 || agg.has(coin) ? null : 0;
+    };
     const enriched = coins.map((c) => ({
       ...c,
       netBias: c.netNtlUsd > 0 ? "long" : c.netNtlUsd < 0 ? "short" : "flat",
       change1hUsd: changeOf(change1h, c.coin),
       change24hUsd: changeOf(change24h, c.coin),
     }));
+
+    const changeNote =
+      change1h.walletsCompared === 0 || change24h.walletsCompared === 0
+        ? noHistoryNote(snapshots, accounts.length)
+        : enriched.some((c) => c.change1hUsd === null || c.change24hUsd === null)
+          ? "A null change: no wallet holding that coin has a snapshot that old yet."
+          : null;
 
     const lead = enriched[0];
     return {
@@ -90,7 +101,7 @@ export const whalePositions: ToolDef = {
         snapshots,
         change1h: { walletsCompared: change1h.walletsCompared, baselineAgeMinutes: change1h.baselineAgeMinutes },
         change24h: { walletsCompared: change24h.walletsCompared, baselineAgeMinutes: change24h.baselineAgeMinutes },
-        changeNote: change1h.walletsCompared > 0 && change24h.walletsCompared > 0 ? null : noHistoryNote(snapshots, accounts.length),
+        changeNote,
         coins: enriched,
         disclaimer: ANALYTICS_DISCLAIMER,
       },

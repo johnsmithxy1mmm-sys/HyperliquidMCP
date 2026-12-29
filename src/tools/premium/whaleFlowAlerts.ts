@@ -67,7 +67,7 @@ export const whaleFlowAlerts: ToolDef = {
       ctx, accounts, dex, now, lookbackMs, Math.max(lookbackMs / 2, MIN_TOLERANCE_MS),
     );
     const snapshots = snapshotSource(cohort, dex);
-    if (snapshots === "on_call") recordOnCall(ctx, accounts, dex, now);
+    if (snapshots === "on_call") recordOnCall(ctx, cohort, accounts, dex, now);
     const baselineFound = walletsCompared > 0;
 
     const alerts = [...flows]

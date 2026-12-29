@@ -19,14 +19,14 @@ export const traderReport: ToolDef = {
   description:
     "Behavioral report for any wallet from its fills: winrate, average R (avg win / avg loss), total realized PnL, " +
     "PnL curve, holding-time style (scalp vs swing), fees paid, and most-traded coins. A trade is one order, however " +
-    "many fills it took. Reads the latest 2,000 fills; `fullHistory: true` walks up to the 10,000 Hyperliquid serves " +
+    "many fills it took. Reads the latest 2,000 fills; `fullHistory: true` walks all that Hyperliquid serves, about 10,000 or more " +
     "(slow for active wallets). `historyTruncated` and `periodStart` say when that covers less than the lookback. " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
     address: z.string().describe("EVM 0x address."),
     lookbackDays: z.number().int().min(1).max(365).default(30),
     curvePoints: z.number().int().min(2).max(200).default(50).describe("Downsampled points in the returned PnL curve."),
-    fullHistory: z.boolean().default(false).describe("Walk up to 10,000 fills instead of the latest 2,000. Slow for active wallets."),
+    fullHistory: z.boolean().default(false).describe("Walk all the fills Hyperliquid serves (about 10,000 or more) instead of the latest 2,000. Slow for active wallets."),
   },
   outputSchema: {
     address: z.string(),

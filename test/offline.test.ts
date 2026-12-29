@@ -35,7 +35,7 @@ import BetterSqlite3 from "better-sqlite3";
 import { collectAdminStats, currentPeriod } from "../src/admin/stats.js";
 import { rankCohort, pnlForWindow } from "../src/hl/cohortRank.js";
 import { calibrate, spearman, rankWithTies, spearmanPValue } from "../src/smartmoney/calibration.js";
-import { ScoreStore, MAX_RESOLVE_ATTEMPTS, SCORE_HORIZON_DAYS } from "../src/store/scoreStore.js";
+import { ScoreStore, SCORE_HORIZON_DAYS } from "../src/store/scoreStore.js";
 import { scoreTolerangeMs } from "../src/store/signalStore.js";
 import { ScoreSampler } from "../src/smartmoney/scoreSampler.js";
 import type { ToolContext } from "../src/tools/registry.js";
@@ -621,14 +621,16 @@ test("score store abandons unresolvable rows instead of blocking the queue", () 
   const first = store.due(1, now);
   assert.equal(first[0].address, "0xbad");
 
-  // One failure is enough to send it behind untried rows: ordering is by
-  // attempts before age, so a failing row can never hold the head of the queue.
-  store.markAttempt(first[0].id);
-  assert.equal(store.due(1, now)[0].address, "0xgood");
-
-  // Once its attempt budget is spent it drops out of the queue entirely.
+  // One failure is enough to send it behind untried rows, also once its turn
+  // comes again, so a failing row can never hold the head of the queue.
   const poisonId = first[0].id;
-  for (let i = 1; i < MAX_RESOLVE_ATTEMPTS; i++) store.markAttempt(poisonId);
+  store.defer(poisonId, now + 1);
+  assert.deepEqual(store.due(10, now).map((r) => r.address), ["0xgood"]);
+  assert.deepEqual(store.due(10, now + 1).map((r) => r.address), ["0xgood", "0xbad"]);
+  assert.equal(store.abandoned(), 0);
+
+  // Given up, it drops out of the queue entirely.
+  store.abandon(poisonId);
   const remaining = store.due(10, now);
   assert.deepEqual(remaining.map((r) => r.address), ["0xgood"]);
   assert.equal(store.abandoned(), 1);
@@ -1326,7 +1328,7 @@ function partialCohortCtx() {
       return walletWithBtc(-1);
     },
   };
-  return { cohort: [whale, minnow], ctx: { hl, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext };
+  return { cohort: [whale, minnow], ctx: { hl, config: { whaleAddresses: [] }, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext };
 }
 
 test("hl_whale_flow_alerts reports no flow from a partially loaded cohort", async () => {
@@ -2574,7 +2576,7 @@ function hip3WhaleCtx(xyzSzi = 1) {
     clearinghouseState: async (_user: string, dex?: string) => (dex === "xyz" ? walletWith("xyz:XYZ100", xyzSzi, "25000") : walletWithBtc(1)),
   });
   const walletPositions = new WalletPositionStore(new BetterSqlite3(":memory:"));
-  return { hl, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext;
+  return { hl, config: { whaleAddresses: [] }, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext;
 }
 
 const WHALE = "0x1111111111111111111111111111111111111111";

@@ -9,11 +9,10 @@
  * small chunks with pauses. Never throws: a missed pass is a gap, not an outage.
  */
 import type { ToolContext } from "../tools/registry.js";
-import { isAddress } from "../core/format.js";
 import { log } from "../logger.js";
-import { cohortStrategy, envNum, OPEN_POSITIONS } from "./cohortRefresh.js";
+import { cohortStrategy, envNum, OPEN_POSITIONS, snapshotPeriodMin } from "./cohortRefresh.js";
 import { positionsOf } from "./whaleChange.js";
-import { fetchCohortAccounts } from "./whales.js";
+import { fetchCohortAccounts, trackedWallets } from "./whales.js";
 
 const CHUNK_SIZE = 5;
 const CHUNK_PAUSE_MS = 2_000;
@@ -25,7 +24,7 @@ const MIN_LOADED_SHARE = 0.8;
 
 export class WhaleTracker {
   private timer: NodeJS.Timeout | undefined;
-  private running = false;
+  private running: Promise<number> | undefined;
   private lastRankedAt = -Infinity;
 
   /** ctx needs only `config`, `hl` and `store`. */
@@ -38,8 +37,7 @@ export class WhaleTracker {
   start(ready: Promise<void> = Promise.resolve()): void {
     // Runs without a wallet source too: on-call snapshots still need pruning.
     if (this.timer) return;
-    // At most an hour apart: a 1h change needs a snapshot about that old.
-    const periodMs = Math.min(60, Math.max(5, envNum("HL_WHALE_SNAPSHOT_MIN", 15))) * 60_000;
+    const periodMs = snapshotPeriodMin() * 60_000;
     void ready.then(() => this.runOnce());
     this.timer = setInterval(() => void this.runOnce(), periodMs);
     this.timer.unref?.();
@@ -51,13 +49,31 @@ export class WhaleTracker {
     this.timer = undefined;
   }
 
+  /** The leaderboard has arrived after the first pass: snapshot and rank its wallets now, not within the hour. */
+  async poolLoaded(): Promise<void> {
+    await this.running; // that pass reads the pool from before the load
+    this.lastRankedAt = -Infinity;
+    await this.runOnce();
+  }
+
   /** One pass over the pool. Exposed for tests. Returns how many wallets were recorded. */
   async runOnce(now = Date.now()): Promise<number> {
     if (this.running) return 0;
-    this.running = true;
+    this.running = this.pass(now).finally(() => {
+      this.running = undefined;
+    });
+    return this.running;
+  }
+
+  private async pass(now: number): Promise<number> {
     try {
-      const { walletPositions } = this.ctx.store;
-      const pool = this.pool();
+      const { config, store } = this.ctx;
+      const { walletPositions } = store;
+      const pool = trackedWallets(this.ctx);
+      // Before the first leaderboard load the pool is little more than the old
+      // cohort, and ranking that would only whittle it down. Read here: a load
+      // during the pass does not change what the pass has covered.
+      const rankable = !config.leaderboardUrl || store.cohort.candidates().length > 0;
       const startedAt = Date.now();
       let loaded = 0;
       for (let i = 0; i < pool.length; i += CHUNK_SIZE) {
@@ -71,23 +87,13 @@ export class WhaleTracker {
       }
       walletPositions.prune(now);
       if (loaded < pool.length) log.warn("whale snapshot incomplete", { loaded, pool: pool.length });
-      if (loaded > 0 && loaded >= pool.length * MIN_LOADED_SHARE && now - this.lastRankedAt >= RANK_EVERY_MS) this.rank(pool, now);
+      const enough = loaded > 0 && loaded >= pool.length * MIN_LOADED_SHARE;
+      if (rankable && enough && now - this.lastRankedAt >= RANK_EVERY_MS) this.rank(pool, now);
       return loaded;
     } catch (err) {
       log.warn("whale snapshot failed", { err: err instanceof Error ? err.message : String(err) });
       return 0;
-    } finally {
-      this.running = false;
     }
-  }
-
-  private pool(): string[] {
-    const { config, store } = this.ctx;
-    const manual = config.whaleAddresses.filter(isAddress).map((a) => a.toLowerCase());
-    if (!config.leaderboardUrl) return [...new Set(manual)];
-    // The current cohort too: a whale that closed and withdrew leaves the
-    // leaderboard pool, but must stay for the rest of its 24h.
-    return [...new Set([...store.cohort.candidates(), ...manual, ...(store.cohort.get()?.addresses ?? [])])];
   }
 
   private rank(pool: string[], now: number): void {

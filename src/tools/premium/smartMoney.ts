@@ -26,7 +26,7 @@ export const smartMoneyScore: ToolDef = {
     "IMPORTANT: this is a descriptive screener, NOT a validated predictor — the component weights are chosen by " +
     "judgement and have not been shown to predict future returns. Check `calibration` in the response for the " +
     "current out-of-sample evidence, and hl_score_calibration for detail. Use it to shortlist wallets to inspect, " +
-    "not as a forecast. Trades are counted by order, over each wallet's latest 2,000 fills. The server's own whales are " +
+    "not as a forecast. Trades are counted by order, over each wallet's latest 2,000 fills; `periodStart` says since when. The server's own whales are " +
     "profiled daily in the background (`profileAgeSeconds`); at most 8 other wallets are analyzed per call, and " +
     "`notAnalyzed` says how many were left out. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
     ANALYTICS_DISCLAIMER,
@@ -79,6 +79,7 @@ export const smartMoneyScore: ToolDef = {
           avgHoldMinutes: p.avgHoldMinutes,
           closedTrades: p.closedTrades,
           historyTruncated: p.historyTruncated,
+          periodStart: p.periodStart,
           profileAgeSeconds: Math.max(0, Math.round((now - at) / 1000)),
           components: s.components,
         };

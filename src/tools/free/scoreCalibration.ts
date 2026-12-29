@@ -54,7 +54,7 @@ export const scoreCalibration: ToolDef = {
           "elapses, the change of that wallet's perp PnL history over the window (realized plus unrealized, all perp " +
           "dexes) is measured (deposit-immune, unlike equity change) and divided by the account value at sampling time, so account size alone cannot " +
           "correlate with it. Account value covers the main dex plus the HIP-3 dexes the wallet traded. A " +
-          "window the history does not cover gets no outcome. The record started over in v1.17.0, when the score began " +
+          "window the history no longer reaches gets no outcome. The record started over in v1.17.0, when the score began " +
           "counting orders instead of partial fills: earlier observations are excluded. Per wallet, only observations whose forward windows do not overlap count toward n, since " +
           "daily rows of one wallet share almost all of their outcome. " +
           "Spearman rank correlation is used because only the ordering matters and returns are " +

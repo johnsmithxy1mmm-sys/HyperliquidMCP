@@ -37,7 +37,7 @@ that attaches a builder code to orders.
 | `hl_hip3_analytics` | HIP-3 (builder-deployed / RWA / equity) perp metrics + external basis |
 | `hl_portfolio_risk` | Liquidation distance, effective leverage, concentration, stress scenarios both ways (±5/±10/±20% by default, or your own shifts) with the worst one named (for a short, a rise), PnL Sharpe |
 | `hl_vault_screener` | Vaults by APR, max drawdown, Sharpe/Sortino, age, TVL (the vault's whole equity), leader share |
-| `hl_trader_report` | Wallet breakdown: winrate and avg R by order, PnL curve, scalp/swing style, top coins. Reads the latest 2,000 fills; `fullHistory: true` walks up to 10,000 |
+| `hl_trader_report` | Wallet breakdown: winrate and avg R by order, PnL curve, scalp/swing style, top coins. Reads the latest 2,000 fills; `fullHistory: true` walks all that Hyperliquid serves (about 10,000 or more) |
 
 ### Agent-native (v0.3) — the differentiators
 | Tool | Tier | What it does |
@@ -46,10 +46,10 @@ that attaches a builder code to orders.
 | `hl_poll_alerts` | premium | Retrieve fired alert events since your last poll (at-least-once), each with a signed signal payload. |
 | `hl_signal_track_record` | premium | Transparent, **verifiable performance** of emitted signals: hit-rate and avg/median direction-adjusted forward return per signal type. |
 | `hl_request_free_key` | free | **Self-serve API key** — one call, no signup, grants 100 premium calls/month. Send it as `X-API-Key`. This is the intended first call for any new agent: premium tools point at it by name when they need a key. |
-| `hl_buy_pro` | paid ($29, x402) | **Buy 30 days of Pro** over x402 (USDC on Base): a new key, or the key in `X-API-Key` renewed (a free key is upgraded in place). Remote server only. |
+| `hl_buy_pro` | paid ($29, x402) | **Buy 30 days of Pro** over x402 (USDC on Base): a new key, or the key in `X-API-Key` renewed (a free key is upgraded in place; a key that is not valid is refused before any payment). Remote server only. |
 | `hl_signal_pubkey` | free | Ed25519 public key to independently **verify** any signal's authenticity + timestamp. |
 | `hl_admin_stats` | free (own gate) | **Operator only** — requires `adminSecret` matching `HYPERSIGNAL_ADMIN_SECRET`. Per-key usage this billing period, top tools, active alerts, signal track record, x402 payment counts. |
-| `hl_smart_money_score` | premium | Rank a cohort by a **smart-money screening score** (risk-adjusted perf + winrate + reward/risk + size + activity) with behavioral **labels** (whale, sharp, scalper, market_maker_like, high_conviction, …). The server's own whales are profiled daily in the background (each row carries the profile's age); up to 8 other wallets are analyzed per call and the answer says how many were left out. A descriptive screener over past results — see `hl_score_calibration` before treating it as a forecast. |
+| `hl_smart_money_score` | premium | Rank a cohort by a **smart-money screening score** (risk-adjusted perf + winrate + reward/risk + size + activity) with behavioral **labels** (whale, sharp, scalper, market_maker_like, high_conviction, …). The server's own whales are profiled daily in the background (each row carries the profile's age); up to 8 other wallets are analyzed per call and the answer says how many were left out. `periodStart` in each row says since when its trades are counted. A descriptive screener over past results — see `hl_score_calibration` before treating it as a forecast. |
 | `hl_score_calibration` | free | **Out-of-sample evidence** for the smart-money score: Spearman rank correlation between score and the return each wallet went on to earn over the next 30 days (perp PnL, realized and unrealized, over account value when sampled), p-value, and mean forward return per score quartile. Free on purpose — a claim about predictive power should be checkable before you pay for it. The server scores its own cohort daily, so this fills in whether or not anyone is calling the paid tool. Observations start with v1.17.0, which changed how trades and outcomes are measured. |
 | `hl_coordination_scan` | premium | Find wallets holding near-identical exposure (cosine similarity) — likely the **same entity / copy-bot / coordinated group**; returns clusters + strongest pairs. |
 | `hl_polymarket_divergence` | premium | Compare **Polymarket** price-threshold odds against the probability implied by Hyperliquid price + realized vol — a cross-market mispricing edge no other MCP offers. Also audits the market's own price ladder for **logically impossible orderings** (a further threshold priced above a nearer one), collapses duplicate contract listings, reports each estimate's **volatility-sensitivity range**, and flags extreme tails where a diffusion model is blind to jump risk. |
@@ -63,10 +63,15 @@ Every emitted signal is **cryptographically signed** and scored against forward 
 By default, the 60 wallets with the largest open positions: their peak total notional over the last 24 hours,
 so a whale that closed everything an hour ago is still there and its exit shows. The server takes them from a
 pool of about 300 leaderboard wallets (largest, most profitable, most active) plus `HL_WHALE_ADDRESSES`, records
-the pool's main-dex positions every 15 minutes and re-ranks hourly. Any tool also accepts your own `cohort`.
+the pool's main-dex positions every 15 minutes (by default) and re-ranks hourly. Any tool also accepts your own `cohort`.
+
+On a first start, or after more than a day down, the whale tools answer `cohort_collecting` for a few minutes, until
+the leaderboard has loaded and the pool has been read once. With `HL_WHALE_ADDRESSES` set they use that list meanwhile.
+If the leaderboard stays unreachable, a cohort up to 7 days old is served as `source: "auto_stale"`.
 
 Changes compare the same wallets then and now: the answer carries how many were compared and the real age of the
-baseline. Until a snapshot is old enough the change is `null` with a note, not 0. For HIP-3 dexes and for wallets
+baseline. Until a snapshot is old enough the change is `null` with a note, not 0; so is the change of a coin held only
+by wallets without such a snapshot. For HIP-3 dexes and for wallets
 you pass in, positions are recorded only when the tool is called (`snapshots: "on_call"`).
 
 ### Alert delivery by webhook
@@ -210,13 +215,15 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
   | `HL_COHORT_STRATEGY` | `openPositions` | `accountValue`, `pnlMonth` or `pnlAllTime` pick the cohort by the leaderboard instead. |
   | `HL_COHORT_SIZE` | 60 | Wallets in the cohort. |
   | `HL_COHORT_MIN_EQUITY` | 50000 | Smallest account (USD) taken from the leaderboard. |
-  | `HL_COHORT_REFRESH_MIN` | 60 | How often the leaderboard is read, minutes (at least 15). |
+  | `HL_COHORT_REFRESH_MIN` | 60 | How often the leaderboard is read, minutes (at least 15). A failed read is retried after 2 to 15 minutes. |
   | `HL_WHALE_SNAPSHOT_MIN` | 15 | How often positions are recorded, minutes (5 to 60). |
 
-  Snapshots are kept in full for 26 hours, then one per wallet per day for 90 days.
+  Snapshots are kept in full for 26 hours, then one per wallet per day for 90 days. Wallets that only a caller
+  asked about are kept for 26 hours.
 - **Score calibration:** `HL_SCORE_SAMPLE_SIZE` (default 60, the whole cohort), `HL_SCORE_SAMPLE_INTERVAL_HOURS` (24),
   `HL_SCORE_SAMPLE_DELAY_SEC` (300), `HL_SCORE_SAMPLE_ENABLED` (true). The same daily pass fills the profiles
-  `hl_smart_money_score` serves.
+  `hl_smart_money_score` serves. An outcome can be read for about 30 days after its window ends, so an outage or
+  downtime shorter than that loses none.
 - **x402:** when a request has no key, trial or quota left and `X402_ENABLED=true`, premium tools return an x402
   payment-required response with requirements; after facilitator verification+settlement the call
   runs. Without a facilitator it fails closed (never fabricates a payment).

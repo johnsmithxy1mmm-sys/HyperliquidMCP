@@ -1,5 +1,5 @@
 /** Trades counted by order, the fast trader report, and the restarted score calibration. */
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import BetterSqlite3 from "better-sqlite3";
 import { z } from "zod";
@@ -141,18 +141,26 @@ test("observations from before v1.17.0 stay stored but neither count nor block t
   assert.deepEqual(store.outcomes(), []);
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM score_snapshots`).get() as { n: number }).n, 2);
   assert.doesNotThrow(() => new ScoreStore(db), "the migration runs again on every start");
+  assert.equal(store.due(10, today + 31 * DAY)[0].allTimePnl, null);
 });
 
-/** One observation taken at day 100, its engine, and a perpMonth history served to it. */
-function dueObservation(history: Array<[number, string]>) {
+/** One observation taken at day 100, its engine, and the PnL histories served to it ("fail" makes the request fail). */
+function dueObservation(history: Array<[number, string]>, { allTimePnl, allTimeNow }: { allTimePnl?: number; allTimeNow?: string } = {}) {
   const scores = new ScoreStore(new BetterSqlite3(":memory:"));
   const ts = 100 * DAY;
-  scores.record({ address: addr(1), score: 60, accountValue: 1000, horizonDays: SCORE_HORIZON_DAYS, ts });
+  scores.record({ address: addr(1), score: 60, accountValue: 1000, horizonDays: SCORE_HORIZON_DAYS, ts, allTimePnl });
+  const served = { history: history as Array<[number, string]> | "fail" };
   const store = { alerts: { listActive: () => [] }, signals: { dueForScoring: () => [] }, scores } as unknown as Warehouse;
   const hl = {
-    portfolio: async () => [["month", { pnlHistory: [[0, "999"]] }], ["perpMonth", { pnlHistory: history }]],
+    portfolio: async (address: string) => {
+      if (served.history === "fail" || address === addr(666)) throw new Error("503");
+      return [
+        ["month", { pnlHistory: [[0, "999"]] }], ["perpMonth", { pnlHistory: served.history }],
+        ...(allTimeNow === undefined ? [] : [["perpAllTime", { pnlHistory: [[0, "0.0"], [1, allTimeNow]] }]]),
+      ];
+    },
   } as unknown as HyperliquidClient;
-  return { scores, ts, end: ts + 30 * DAY, engine: new AlertEngine(hl, store, {} as SignalSigner, {} as ToolContext) };
+  return { scores, served, ts, end: ts + 30 * DAY, engine: new AlertEngine(hl, store, {} as SignalSigner, {} as ToolContext) };
 }
 
 test("the outcome is the change of the wallet's perp PnL history over the window", async () => {
@@ -176,6 +184,101 @@ test("a window the history does not cover gets no outcome", async () => {
   assert.deepEqual(o.scores.outcomes(), []);
   assert.deepEqual(o.scores.counts(), { total: 1, resolved: 0, pending: 1 });
   assert.equal(o.scores.abandoned(), 1, "it can never be covered later");
+});
+
+test("the outcome does not depend on when it is read: a server that was down for three weeks still gets it", async () => {
+  const end = 130 * DAY;
+  // Sampled at an all-time PnL of 1,000. Now it is 1,700, of which 400 came after the window: 300 in it.
+  const month: Array<[number, string]> = [[end - 9 * DAY, "0.0"], [end - DAY, "50"], [end + DAY, "150"], [end + 21 * DAY, "500"]];
+  const o = dueObservation(month, { allTimePnl: 1_000, allTimeNow: "1700" });
+
+  await o.engine.tick(end + 21 * DAY);
+
+  assert.deepEqual(o.scores.outcomes(), [{ score: 60, forwardReturn: 0.3 }]);
+});
+
+test("once the month no longer reaches back to the end of the window the observation gets no outcome", async () => {
+  const end = 130 * DAY;
+  const o = dueObservation([[end + DAY, "0.0"], [end + 31 * DAY, "500"]], { allTimePnl: 1_000, allTimeNow: "1700" });
+
+  await o.engine.tick(end + 31 * DAY);
+
+  assert.deepEqual(o.scores.outcomes(), []);
+  assert.equal(o.scores.abandoned(), 1);
+});
+
+test("failed requests do not write an observation off while its outcome can still be read", async () => {
+  const end = 130 * DAY;
+  const MINUTE = 60_000;
+  const month: Array<[number, string]> = [[end - DAY, "0.0"], [end + DAY, "0.0"]];
+  const o = dueObservation("fail" as never, { allTimePnl: 0, allTimeNow: "100" });
+  for (let i = 0; i < 60; i++) await o.engine.tick(end + i * MINUTE); // an hour of outage
+  assert.equal(o.scores.abandoned(), 0);
+
+  o.served.history = month;
+  for (let i = 60; i < 120; i++) await o.engine.tick(end + i * MINUTE);
+
+  assert.deepEqual(o.scores.outcomes(), [{ score: 60, forwardReturn: 0.1 }]);
+});
+
+test("an address that always fails does not hold up the others, and is given up once out of reach", async () => {
+  const end = 130 * DAY;
+  const o = dueObservation([[end - DAY, "0.0"], [end + 2 * DAY, "0.0"]], { allTimePnl: 0, allTimeNow: "100" });
+  // 40 older rows of one dead address, ahead of the healthy one by age.
+  for (let i = 1; i <= 40; i++) {
+    o.scores.record({ address: addr(666), score: 1, accountValue: 1, horizonDays: SCORE_HORIZON_DAYS, ts: o.ts - i * DAY, allTimePnl: 0 });
+  }
+
+  for (let i = 0; i < 60; i++) await o.engine.tick(end + i * 60_000);
+
+  assert.equal(o.scores.outcomes().length, 1);
+  o.scores.record({ address: addr(2), score: 50, accountValue: 1000, horizonDays: SCORE_HORIZON_DAYS, ts: o.ts + 1, allTimePnl: 0 });
+  await o.engine.tick(end + 60 * 60_000);
+  assert.equal(o.scores.counts().resolved, 2, "a new observation goes ahead of retries");
+
+  for (let i = 0; i < 20; i++) await o.engine.tick(end + 32 * DAY + i * 60_000);
+  assert.equal(o.scores.abandoned(), 40);
+});
+
+test("the sampler stores the all-time perp PnL with each observation, and samples even when it cannot be read", async () => {
+  const db = new BetterSqlite3(":memory:");
+  const scores = new ScoreStore(db);
+  const hl = {
+    ...countingHl([]),
+    portfolio: async (address: string) => {
+      if (address === addr(2)) throw new Error("503");
+      return [["perpMonth", { pnlHistory: [[1, "5"]] }], ["perpAllTime", { pnlHistory: [[1, "10"], [2, "-1234.5"]] }]];
+    },
+  };
+  const ctx = { config: { whaleAddresses: [addr(1), addr(2)] }, hl, store: { cohort: { get: () => null }, scores } } as unknown as ToolContext;
+
+  await new ScoreSampler(ctx, 0).runOnce(100 * DAY);
+
+  const saved = scores.due(10, 200 * DAY).map((r) => [r.address, r.allTimePnl]);
+  assert.deepEqual(saved.sort(), [[addr(1), -1234.5], [addr(2), null]]);
+});
+
+test("a sample refused because the cohort is still being collected is retried within the day", async () => {
+  const cohort: { get: () => unknown } = { get: () => null };
+  const scores = new ScoreStore(new BetterSqlite3(":memory:"));
+  const ctx = { config: { whaleAddresses: [], leaderboardUrl: "http://lb.test" }, hl: countingHl([]), store: { cohort, scores } } as unknown as ToolContext;
+  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const sampler = new ScoreSampler(ctx, 0);
+  try {
+    sampler.start();
+    mock.timers.tick(300_000);
+    await settle();
+    assert.equal(scores.counts().total, 0);
+
+    cohort.get = () => ({ addresses: [addr(1)], ageSeconds: 1, strategy: "openPositions" });
+    mock.timers.tick(10 * 60_000);
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(scores.counts().total, 1);
+  } finally {
+    sampler.stop();
+    mock.timers.reset();
+  }
 });
 
 test("the sampler scores the whole cohort of 60 with one fills request each and keeps the profiles", async () => {
@@ -211,6 +314,22 @@ test("hl_smart_money_score uses background profiles, loads at most 8 live and sa
   const ages = out.ranked.map((r: { profileAgeSeconds: number }) => r.profileAgeSeconds).sort((a: number, b: number) => b - a);
   assert.ok(ages[4] >= 7_200 && ages[5] < 60, String(ages));
   assert.equal(scores.counts().total, 0, "a caller's query never enters the calibration");
+});
+
+test("a wallet whose history is cut says since when it was counted, live and from a stored profile", async () => {
+  const now = Date.now();
+  const hl = countingHl(Array.from({ length: 2_000 }, (_, i) => fill(i, 1, now - i * 1000)));
+  const scores = new ScoreStore(new BetterSqlite3(":memory:"));
+  const ctx = { hl, config: { whaleAddresses: [addr(1)] }, store: { cohort: { get: () => null }, scores } };
+
+  const live = await answer(smartMoneyScore, {}, ctx);
+  const stored = await answer(smartMoneyScore, {}, ctx);
+
+  assert.equal(hl.calls.userFills, 1);
+  for (const { ranked } of [live, stored]) {
+    assert.equal(ranked[0].historyTruncated, true);
+    assert.equal(ranked[0].periodStart, now - 1_999_000);
+  }
 });
 
 test("a profile taken over another lookback is not passed off as the requested one", async () => {
