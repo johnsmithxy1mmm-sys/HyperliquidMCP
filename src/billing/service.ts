@@ -302,6 +302,15 @@ export class BillingService {
   private async paymentCharge(payment: unknown, toolName: string, priceUsdc?: number): Promise<Charge | { reason?: string }> {
     const requirements = buildPaymentRequired(this.config, toolName, priceUsdc).x402;
     const result = await verifyPayment(this.config, this.db, payment, requirements);
+    if (result.reason === "payment_replayed") {
+      // No invoice: its first settlement may have moved the money, and an
+      // invoice here would have the client pay twice.
+      throw new PaymentRequiredError(
+        `${toolName}: this payment signature was already used, and its transfer may have gone through. ` +
+          "Do not pay again for the same call.",
+        { toolName, reason: result.reason },
+      );
+    }
     if (!result.ok || !result.charge) return { reason: result.reason };
     log.info("x402 payment verified and reserved", { toolName });
     const { charge } = result;

@@ -258,6 +258,34 @@ test("an unknown settlement outcome sends no new invoice and keeps the signature
   }, { status: 502, body: "<html>Bad Gateway</html>" });
 });
 
+test("repeating a payment whose settlement is unknown brings no new invoice, for a call and for Pro", async () => {
+  const { rawKey } = new BillingService(config).issueFreeKey("replay-after-502");
+  await withFacilitator(async (calls) => {
+    const proTerms = { ...ACCEPTED, amount: "29000000" };
+    for (const [name, def, auth, accepted, value] of [
+      ["call", premium(), {}, ACCEPTED, "10000"],
+      ["call with a key", premium(), { apiKey: rawKey }, ACCEPTED, "10000"],
+      ["hl_buy_pro", buyPro, {}, proTerms, "29000000"],
+    ] as const) {
+      const signed = authorization(value);
+      const call = await clientFor(def, auth);
+      const viaHeader = await clientFor(def, { ...auth, xPayment: v1Header(signed) });
+      assert.equal((await call(v2(signed, accepted))).structuredContent.reason, "settlement_unconfirmed", name);
+
+      for (const retry of [await call(v2(signed, accepted)), await viaHeader()]) {
+        const { reason, message, accepts, x402, nextStep } = retry.structuredContent;
+        assert.equal(retry.isError, true, name);
+        assert.equal(reason, "payment_replayed", name);
+        assert.deepEqual([accepts, x402, nextStep], [undefined, undefined, undefined], name);
+        assert.match(message, /already used.*may have gone through.*do not pay again/i, name);
+        assert.doesNotMatch(message.replace(/do not pay again/i, ""), /\bpay\b/i, name);
+        assert.deepEqual(retry.content.map((c: { text: string }) => c.text), [message], name);
+      }
+    }
+    assert.equal(calls.settle.length, 3);
+  }, { status: 502, body: "<html>Bad Gateway</html>" });
+});
+
 test("a result that breaks the tool's schema is not charged: no settlement, quota and trial given back", async () => {
   const broken = premium(async () => ({ summary: "the goods", data: { value: "not a number" } }));
   const billing = new BillingService(config);
