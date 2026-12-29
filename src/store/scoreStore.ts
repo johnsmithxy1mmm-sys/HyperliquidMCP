@@ -2,17 +2,18 @@
  * Score snapshots + their forward outcomes.
  *
  * Every time a wallet is scored we record (address, score, time). Later a
- * resolver fills in the realized PnL that wallet earned over the forward
+ * resolver fills in the perp PnL that wallet earned over the forward
  * window. Those pairs are what `calibrate()` needs to answer whether the score
  * has any predictive value — the claim the product currently cannot make.
  *
- * Forward outcome is measured as realized PnL from fills over [ts, ts+horizon],
- * NOT equity change: equity moves with deposits and withdrawals, which have
+ * Forward outcome is the change of the wallet's perp PnL history (realized and
+ * unrealized) over [ts, ts+horizon], NOT equity change: equity moves with deposits and withdrawals, which have
  * nothing to do with trading skill.
  */
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import type { ScoredOutcome } from "../smartmoney/calibration.js";
+import type { TraderProfile } from "../smartmoney/profile.js";
 import { log } from "../logger.js";
 
 export interface DueSnapshot {
@@ -23,18 +24,19 @@ export interface DueSnapshot {
 }
 
 /**
- * How a snapshot's account value was measured. Before v1.14.0 it was the main
- * dex only ("main"), while forward PnL already covered HIP-3 fills; those rows
- * overstate returns for HIP-3 traders and are left out of calibration, of the
- * resolver queue and of the counts reported next to calibration.
+ * How an observation was measured. v1.17.0 started the record over: the score
+ * now counts orders instead of partial fills, and the outcome comes from the
+ * wallet's PnL history instead of its last 10,000 fills (hours, for an active
+ * whale). Older rows ("main", "traded_dexes") stay in the table but are left out
+ * of calibration, the daily dedupe, the resolver queue and the reported counts.
  */
-export const EQUITY_BASIS = "traded_dexes";
+export const EQUITY_BASIS = "perp_pnl_history";
 
 /** A snapshot is abandoned after this many failed resolution attempts. */
 export const MAX_RESOLVE_ATTEMPTS = 5;
 
 /**
- * Forward window over which a score's realized PnL outcome is measured.
+ * Forward window over which a score's PnL outcome is measured.
  * Shared by the tool and the background sampler: if these ever diverged, the
  * two would write into different horizons and neither sample would fill up.
  */
@@ -55,6 +57,13 @@ export class ScoreStore {
       );
       CREATE INDEX IF NOT EXISTS idx_score_unresolved ON score_snapshots(resolved_at, ts);
       CREATE INDEX IF NOT EXISTS idx_score_addr_ts ON score_snapshots(address, ts);
+      CREATE TABLE IF NOT EXISTS trader_profiles (
+        address       TEXT NOT NULL,
+        lookback_days INTEGER NOT NULL,
+        at            INTEGER NOT NULL,
+        profile       TEXT NOT NULL,
+        PRIMARY KEY (address, lookback_days)
+      );
     `);
     // Added after v1.2.0: attempt tracking so one permanently failing address
     // cannot sit at the head of the queue forever and starve every later row.
@@ -65,12 +74,13 @@ export class ScoreStore {
     if (!this.hasColumn("equity_basis")) {
       db.exec(`ALTER TABLE score_snapshots ADD COLUMN equity_basis TEXT NOT NULL DEFAULT 'main'`);
     }
-    // Enforce the per-(address, day, horizon) dedupe in the schema, not just in
+    // Enforce the per-(address, day, horizon, basis) dedupe in the schema, not just in
     // the read-then-write in record(): stdio and http can share one DB file.
     try {
       db.exec(`
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_score_dedupe
-          ON score_snapshots(address, horizon_days, ts / 86400000);
+        DROP INDEX IF EXISTS idx_score_dedupe; -- ignored the basis: an old row blocked today's new one
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_score_dedupe_basis
+          ON score_snapshots(address, horizon_days, equity_basis, ts / 86400000);
       `);
     } catch {
       // A pre-existing DB may already hold duplicates from the read-then-write
@@ -102,9 +112,9 @@ export class ScoreStore {
     const existing = this.db
       .prepare(
         `SELECT 1 FROM score_snapshots
-         WHERE address = ? AND horizon_days = ? AND ts >= ? AND ts < ?`,
+         WHERE address = ? AND horizon_days = ? AND equity_basis = ? AND ts >= ? AND ts < ?`,
       )
-      .get(input.address, input.horizonDays, dayStart, dayStart + 86_400_000);
+      .get(input.address, input.horizonDays, EQUITY_BASIS, dayStart, dayStart + 86_400_000);
     if (existing) return;
 
     this.db
@@ -145,6 +155,26 @@ export class ScoreStore {
     this.db.prepare(`UPDATE score_snapshots SET attempts = attempts + 1 WHERE id = ?`).run(id);
   }
 
+  /** Give up on a row whose outcome can never be known. */
+  abandon(id: string): void {
+    this.db.prepare(`UPDATE score_snapshots SET attempts = ? WHERE id = ?`).run(MAX_RESOLVE_ATTEMPTS, id);
+  }
+
+  /** Keep a wallet's latest profile, so a paid call need not fetch its fills again. */
+  saveProfile(profile: TraderProfile, lookbackDays: number, at = Date.now()): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO trader_profiles (address, lookback_days, at, profile) VALUES (?, ?, ?, ?)`)
+      .run(profile.address, lookbackDays, at, JSON.stringify(profile));
+  }
+
+  /** Stored profile for exactly this lookback, taken at or after `since`. */
+  getProfile(address: string, lookbackDays: number, since: number): { profile: TraderProfile; at: number } | undefined {
+    const row = this.db
+      .prepare(`SELECT at, profile FROM trader_profiles WHERE address = ? AND lookback_days = ? AND at >= ?`)
+      .get(address, lookbackDays, since) as { at: number; profile: string } | undefined;
+    return row && { profile: JSON.parse(row.profile) as TraderProfile, at: row.at };
+  }
+
   /**
    * Whether a sample already exists for the given UTC day and horizon.
    *
@@ -157,9 +187,9 @@ export class ScoreStore {
     const row = this.db
       .prepare(
         `SELECT 1 FROM score_snapshots
-         WHERE horizon_days = ? AND ts >= ? AND ts < ? LIMIT 1`,
+         WHERE horizon_days = ? AND equity_basis = ? AND ts >= ? AND ts < ? LIMIT 1`,
       )
-      .get(horizonDays, dayStart, dayStart + 86_400_000);
+      .get(horizonDays, EQUITY_BASIS, dayStart, dayStart + 86_400_000);
     return row !== undefined;
   }
 

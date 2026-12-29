@@ -10,9 +10,9 @@
  * Design constraints this respects:
  *   - Only server-selected cohorts enter the sample (same rule the tool
  *     enforces), so the published calibration figure stays unsteerable.
- *   - Work is chunked with pauses. The Hyperliquid weight budget is shared and
- *     FIFO, so walking 40 wallets in one burst would queue ahead of live
- *     requests and add seconds of latency to paying calls.
+ *   - One wallet at a time with pauses. The Hyperliquid weight budget is shared
+ *     and FIFO, so walking 60 wallets in one burst would queue ahead of live
+ *     requests and add minutes of latency to paying calls.
  *   - Idempotent per UTC day: a restart loop must not re-walk the cohort.
  *   - Never throws. A failed sample is a missed data point, not an outage.
  */
@@ -34,11 +34,10 @@ function envFlag(name: string, def: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(raw);
 }
 
-/** Wallets fetched per chunk, and the pause between chunks. */
-const CHUNK_SIZE = 5;
-const CHUNK_PAUSE_MS = 4_000;
+/** A wallet costs up to ~125 weight (2,000 fills), so this uses under half of the default budget. */
+const WALLET_PAUSE_MS = 15_000;
 /** Lookback used to build each trader profile (matches the tool's default). */
-const LOOKBACK_DAYS = 30;
+export const LOOKBACK_DAYS = 30;
 
 /** Unref'd sleep: a pending pause must never hold a stdio process open. */
 function sleep(ms: number): Promise<void> {
@@ -59,7 +58,10 @@ export class ScoreSampler {
   private running = false;
 
   /** ctx needs only `config`, `hl` and `store` — the same minimal shape the alert engine uses. */
-  constructor(private readonly ctx: ToolContext) {}
+  constructor(
+    private readonly ctx: ToolContext,
+    private readonly pauseMs = WALLET_PAUSE_MS,
+  ) {}
 
   /**
    * Start the daily sampler. The first pass is delayed rather than immediate:
@@ -97,7 +99,7 @@ export class ScoreSampler {
         return { sampled: 0, skipped: true, reason: "already_sampled_today" };
       }
 
-      const size = Math.max(1, Math.floor(envNum("HL_SCORE_SAMPLE_SIZE", 40)));
+      const size = Math.max(1, Math.floor(envNum("HL_SCORE_SAMPLE_SIZE", 60)));
       // `undefined` cohort arg => server-selected source only (auto / env /
       // leaderboard). Passing addresses here would defeat the very rule that
       // keeps the published calibration honest.
@@ -107,10 +109,10 @@ export class ScoreSampler {
       }
 
       let sampled = 0;
-      for (let i = 0; i < cohort.addresses.length; i += CHUNK_SIZE) {
-        const chunk = cohort.addresses.slice(i, i + CHUNK_SIZE);
-        const profiles = await analyzeCohort(this.ctx, chunk, LOOKBACK_DAYS, 2);
-        for (const p of profiles) {
+      for (const [i, address] of cohort.addresses.entries()) {
+        if (i > 0 && this.pauseMs > 0) await sleep(this.pauseMs);
+        for (const p of await analyzeCohort(this.ctx, [address], LOOKBACK_DAYS)) {
+          this.ctx.store.scores.saveProfile(p, LOOKBACK_DAYS);
           const s = scoreTrader(p);
           this.ctx.store.scores.record({
             address: p.address,
@@ -121,7 +123,6 @@ export class ScoreSampler {
           });
           sampled++;
         }
-        if (i + CHUNK_SIZE < cohort.addresses.length) await sleep(CHUNK_PAUSE_MS);
       }
 
       const counts = this.ctx.store.scores.counts();

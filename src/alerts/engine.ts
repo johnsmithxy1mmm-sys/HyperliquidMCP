@@ -13,6 +13,7 @@ import type { SignalSigner } from "../signals/signer.js";
 import { getMarketRows, dexOf } from "../hl/markets.js";
 import { fetchCohortAccounts, aggregateByCoin } from "../hl/whales.js";
 import { resolveCohort } from "../hl/cohort.js";
+import { pnlOverWindow } from "../smartmoney/calibration.js";
 import { evaluateAlert, type EvalInputs } from "./evaluate.js";
 import type { ToolContext } from "../tools/registry.js";
 import { shortHash } from "../core/format.js";
@@ -122,7 +123,9 @@ export class AlertEngine {
           inp.priorPx = prior ? (prior.value as { px: number }).px : undefined;
         }
         if (a.type === "whale_net_flip" && a.params.coin) {
-          inp.whaleNetNtlUsd = whaleNet.get(`${whaleKey(a.params.cohort)}:${a.params.coin}`);
+          const net = whaleNet.get(`${whaleKey(a.params.cohort)}:${a.params.coin}`);
+          inp.whaleNetNtlUsd = net?.ntlUsd;
+          inp.whaleCohortKey = net?.cohortKey;
         }
 
         const res = evaluateAlert(a, inp);
@@ -174,8 +177,8 @@ export class AlertEngine {
     alerts: ReturnType<Warehouse["alerts"]["listActive"]>,
     marketByCoin: Map<string, { markPx: number }>,
     _now: number,
-  ): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
+  ): Promise<Map<string, { ntlUsd: number; cohortKey: string }>> {
+    const out = new Map<string, { ntlUsd: number; cohortKey: string }>();
     // Per cohort, only the dexes its alerts' coins live on (undefined = main dex).
     const cohorts = new Map<string, { cohort: string[] | undefined; dexes: Set<string | undefined> }>();
     for (const a of alerts) {
@@ -188,6 +191,7 @@ export class AlertEngine {
     for (const [key, { cohort, dexes }] of cohorts) {
       try {
         const resolved = await resolveCohort(this.ctxForCohort, cohort, 100);
+        const cohortKey = whaleKey(resolved.addresses);
         for (const dex of dexes) {
           // A delisted dex must not stop the same cohort's alerts on other dexes.
           const accounts = await fetchCohortAccounts(this.ctxForCohort, resolved.addresses, dex).catch((err: unknown) => {
@@ -206,7 +210,7 @@ export class AlertEngine {
             continue;
           }
           const agg = aggregateByCoin(accounts);
-          for (const [coin, c] of agg) out.set(`${key}:${coin}`, c.netNtlUsd);
+          for (const [coin, c] of agg) out.set(`${key}:${coin}`, { ntlUsd: c.netNtlUsd, cohortKey });
         }
       } catch (err) {
         log.warn("whale alert cohort failed", { err: String(err) });
@@ -219,8 +223,9 @@ export class AlertEngine {
   /**
    * Fill in forward outcomes for score snapshots whose horizon has elapsed.
    *
-   * Measures realized PnL from the wallet's fills over the forward window —
-   * deposit-immune, unlike equity change. Bounded to a few wallets per tick so
+   * Measures the change of the wallet's perp PnL history over the forward window —
+   * deposit-immune, unlike equity change, and complete, unlike fills, of which
+   * Hyperliquid serves only the last 10,000. Bounded to a few wallets per tick so
    * this never competes with alert evaluation for the rate-limit budget.
    */
   private async resolveDueScoreOutcomes(now: number): Promise<void> {
@@ -228,9 +233,18 @@ export class AlertEngine {
     for (const snap of due) {
       try {
         const windowEnd = snap.ts + snap.horizonDays * 86_400_000;
-        const fills = await this.hl.userFillsByTime(snap.address, snap.ts, windowEnd);
-        const forwardPnl = fills.reduce((sum, f) => sum + Number(f.closedPnl ?? 0), 0);
-        this.store.scores.setOutcome(snap.id, Number.isFinite(forwardPnl) ? forwardPnl : 0, now);
+        const history = (await this.hl.portfolio(snap.address)).find(([period]) => period === "perpMonth")?.[1].pnlHistory;
+        if (!history?.length) throw new Error("no perpMonth history");
+        // The history spans ~30.4 days, so a window is readable only for some
+        // hours after it ends; one that has slid out never comes back.
+        if (history[0][0] > snap.ts) {
+          this.store.scores.abandon(snap.id);
+          log.warn("score outcome abandoned: window no longer covered", { address: snap.address });
+          continue;
+        }
+        const forwardPnl = pnlOverWindow(history, snap.ts, windowEnd);
+        if (forwardPnl === null || !Number.isFinite(forwardPnl)) throw new Error("perpMonth history does not cover the window");
+        this.store.scores.setOutcome(snap.id, forwardPnl, now);
       } catch (err) {
         // Count the failure so a permanently unresolvable address is eventually
         // abandoned instead of blocking the head of the queue forever.

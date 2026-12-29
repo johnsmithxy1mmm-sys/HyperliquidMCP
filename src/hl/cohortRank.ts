@@ -8,8 +8,11 @@
  */
 import { isAddress, num } from "../core/format.js";
 
-/** How to pick the cohort from a leaderboard. */
-export type CohortStrategy = "accountValue" | "pnlMonth" | "pnlAllTime";
+/** How to rank a leaderboard. */
+export type CohortStrategy = "accountValue" | "pnlMonth" | "pnlAllTime" | "volumeWeek";
+
+/** Rows taken from each leaderboard ranking into the candidate pool. */
+const POOL_PER_RANKING = 150;
 
 export interface RankedWallet {
   address: string;
@@ -47,14 +50,18 @@ function pickAddress(row: RawLeaderboardRow): string | null {
  * ["month",{...}], ["allTime",{...}]]. Returns the pnl for a window, or 0.
  */
 export function pnlForWindow(row: RawLeaderboardRow, window: string): number {
+  return windowValue(row, window, "pnl");
+}
+
+function windowValue(row: RawLeaderboardRow, window: string, field: "pnl" | "vlm"): number {
   const wp = row.windowPerformances;
   if (!Array.isArray(wp)) return 0;
   for (const entry of wp) {
     if (!Array.isArray(entry) || entry.length < 2) continue;
     if (entry[0] !== window) continue;
     const perf = entry[1];
-    if (perf && typeof perf === "object" && "pnl" in perf) {
-      return num((perf as { pnl: unknown }).pnl as string | number);
+    if (perf && typeof perf === "object" && field in perf) {
+      return num((perf as Record<string, unknown>)[field] as string | number);
     }
   }
   return 0;
@@ -97,6 +104,9 @@ export function rankCohort(
       case "pnlAllTime":
         rankBy = pnlAllTime;
         break;
+      case "volumeWeek":
+        rankBy = windowValue(row, "week", "vlm");
+        break;
       case "accountValue":
       default:
         rankBy = accountValue;
@@ -109,4 +119,17 @@ export function rankCohort(
 
   out.sort((a, b) => b.rankBy - a.rankBy);
   return out.slice(0, topN);
+}
+
+/**
+ * Wallets worth watching for large positions: the leaderboard has no position
+ * data, so take the largest, the most profitable and the most active.
+ */
+export function candidatePool(rows: RawLeaderboardRow[], minAccountValue: number): string[] {
+  const rankings: CohortStrategy[] = ["accountValue", "pnlMonth", "volumeWeek"];
+  return [
+    ...new Set(
+      rankings.flatMap((strategy) => rankCohort(rows, { strategy, topN: POOL_PER_RANKING, minAccountValue }).map((w) => w.address)),
+    ),
+  ];
 }

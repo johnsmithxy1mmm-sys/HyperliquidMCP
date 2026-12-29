@@ -1,5 +1,7 @@
 /**
- * Background whale-cohort refresher.
+ * Background leaderboard refresher: the pool of candidate wallets, and the
+ * cohort itself when the operator picked a leaderboard strategy. By default
+ * WhaleTracker picks the cohort from the pool by open positions.
  *
  * IMPORTANT — source honesty: Hyperliquid's documented Info API has no
  * leaderboard endpoint (see docs/PHASE0.md). The only practical source is the
@@ -10,10 +12,22 @@
  */
 import type { Config } from "../config.js";
 import type { CohortStore } from "../store/cohortStore.js";
-import { rankCohort, type CohortStrategy, type RawLeaderboardRow } from "./cohortRank.js";
+import { candidatePool, rankCohort, type CohortStrategy, type RawLeaderboardRow } from "./cohortRank.js";
 import { log } from "../logger.js";
 
-function envNum(name: string, def: number): number {
+const LEADERBOARD_STRATEGIES = ["accountValue", "pnlMonth", "pnlAllTime"] as const;
+/** Default strategy: the wallets with the largest open positions (ranked by WhaleTracker). */
+export const OPEN_POSITIONS = "openPositions";
+
+/** HL_COHORT_STRATEGY. An unknown value falls back to the default, loudly. */
+export function cohortStrategy(): CohortStrategy | typeof OPEN_POSITIONS {
+  const raw = (process.env.HL_COHORT_STRATEGY ?? "").trim();
+  const known = LEADERBOARD_STRATEGIES.find((s) => s === raw);
+  if (!known && raw && raw !== OPEN_POSITIONS) log.warn(`invalid HL_COHORT_STRATEGY; using ${OPEN_POSITIONS}`, { raw });
+  return known ?? OPEN_POSITIONS;
+}
+
+export function envNum(name: string, def: number): number {
   const v = Number(process.env[name]);
   return Number.isFinite(v) && v > 0 ? v : def;
 }
@@ -27,16 +41,16 @@ export class CohortRefresher {
     private readonly store: CohortStore,
   ) {}
 
-  /** Start periodic refresh. No-op when no leaderboard URL is configured. */
-  start(): void {
+  /** Start periodic refresh; resolves after the first one. No-op when no leaderboard URL is configured. */
+  async start(): Promise<void> {
     if (this.timer || !this.config.leaderboardUrl) return;
     // Hourly by default: the leaderboard moves slowly and the endpoint is
     // unofficial — no reason to hammer it.
     const periodMs = Math.max(15 * 60_000, envNum("HL_COHORT_REFRESH_MIN", 60) * 60_000);
-    void this.refresh();
     this.timer = setInterval(() => void this.refresh(), periodMs);
     this.timer.unref?.();
     log.info("cohort refresher started", { periodMs, url: this.config.leaderboardUrl });
+    await this.refresh();
   }
 
   stop(): void {
@@ -66,23 +80,20 @@ export class CohortRefresher {
         return 0;
       }
 
-      // Validate the strategy: an unknown value would silently rank by the
-      // switch default while being stored (and reported) as if it applied.
-      const rawStrategy = (process.env.HL_COHORT_STRATEGY ?? "").trim();
-      const VALID: CohortStrategy[] = ["accountValue", "pnlMonth", "pnlAllTime"];
-      let strategy: CohortStrategy = "accountValue";
-      if ((VALID as string[]).includes(rawStrategy)) strategy = rawStrategy as CohortStrategy;
-      else if (rawStrategy) log.warn("invalid HL_COHORT_STRATEGY; using accountValue", { rawStrategy });
-      const ranked = rankCohort(rows, {
-        strategy,
-        topN: envNum("HL_COHORT_SIZE", 60),
-        minAccountValue: envNum("HL_COHORT_MIN_EQUITY", 50_000),
-      });
-      if (ranked.length === 0) {
+      const minAccountValue = envNum("HL_COHORT_MIN_EQUITY", 50_000);
+      const pool = candidatePool(rows, minAccountValue);
+      if (pool.length === 0) {
         log.warn("cohort refresh: nothing passed filters", { rows: rows.length });
         return 0;
       }
+      this.store.replaceCandidates(pool);
 
+      const strategy = cohortStrategy();
+      if (strategy === OPEN_POSITIONS) {
+        log.info("whale candidates refreshed", { wallets: pool.length, fromRows: rows.length });
+        return pool.length;
+      }
+      const ranked = rankCohort(rows, { strategy, topN: envNum("HL_COHORT_SIZE", 60), minAccountValue });
       this.store.replace(ranked, strategy);
       log.info("cohort refreshed", { wallets: ranked.length, strategy, fromRows: rows.length });
       return ranked.length;

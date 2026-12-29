@@ -17,6 +17,7 @@ import { BillingService } from "./billing/service.js";
 import { PRICING_URL } from "./billing/tiers.js";
 import { AlertEngine } from "./alerts/engine.js";
 import { CohortRefresher } from "./hl/cohortRefresh.js";
+import { WhaleTracker } from "./hl/whaleTracker.js";
 import { ScoreSampler } from "./smartmoney/scoreSampler.js";
 import type { ToolContext } from "./tools/registry.js";
 import { log } from "./logger.js";
@@ -68,12 +69,14 @@ async function main(): Promise<void> {
   const core = new Core(config);
   const billing = new BillingService(config);
 
-  // Keeps the whale cohort current without manual curation (no-op unless
+  // Keeps the pool of whale candidates current without manual curation (no-op unless
   // HL_LEADERBOARD_URL is set).
-  new CohortRefresher(config, core.store.cohort).start();
+  const poolReady = new CohortRefresher(config, core.store.cohort).start();
 
   // Standing-alert engine: evaluates alerts server-side and builds the track record.
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
+  // Position snapshots every 15 minutes, and the cohort ranked from them.
+  new WhaleTracker(cohortCtx).start(poolReady);
   // Telegram delivery is optional: without a token the server behaves as before.
   const telegram = config.telegram.botToken
     ? new TelegramBot(config.telegram.botToken, new TelegramStore(getDb(config.dbPath)), {

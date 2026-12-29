@@ -21,6 +21,8 @@ export interface EvalInputs {
   priorPx?: number;
   /** Current whale net notional USD for the cohort+coin (whale_net_flip). */
   whaleNetNtlUsd?: number;
+  /** Identifies the wallets behind that figure. */
+  whaleCohortKey?: string;
 }
 
 export function evaluateAlert(alert: AlertRecord, inp: EvalInputs): EvalResult {
@@ -84,8 +86,11 @@ function evalWhaleFlip(alert: AlertRecord, inp: EvalInputs): EvalResult {
   const coin = alert.params.coin ?? "?";
   if (inp.whaleNetNtlUsd === undefined || inp.markPx === undefined) return { fired: false };
   const sign = inp.whaleNetNtlUsd > 0 ? 1 : inp.whaleNetNtlUsd < 0 ? -1 : 0;
-  const prevSign = (alert.lastState as { sign?: number } | null)?.sign ?? 0;
-  const state = { sign };
+  const prev = alert.lastState as { sign?: number; cohort?: string } | null;
+  // A sign seen on other wallets (or saved before the cohort was) says nothing
+  // about these: remember the new one instead of firing a signed signal.
+  const prevSign = prev?.cohort === inp.whaleCohortKey ? (prev?.sign ?? 0) : 0;
+  const state = { sign, cohort: inp.whaleCohortKey };
   // Fire on a genuine long<->short flip (ignore flips through/into flat).
   if (sign !== 0 && prevSign !== 0 && sign !== prevSign) {
     const direction: "long" | "short" = sign > 0 ? "long" : "short";

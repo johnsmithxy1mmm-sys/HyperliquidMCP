@@ -43,6 +43,7 @@ import { aggregateByCoin, type CohortAccount } from "../src/hl/whales.js";
 import { clampFee } from "../src/config.js";
 import { TtlLruCache } from "../src/core/cache.js";
 import { InMemorySnapshotStore } from "../src/core/snapshots.js";
+import { WalletPositionStore } from "../src/store/walletPositionStore.js";
 import { AlertEngine } from "../src/alerts/engine.js";
 import type { Warehouse } from "../src/store/warehouse.js";
 import { resolveTarget } from "../apify-actor/target.js";
@@ -651,7 +652,7 @@ test("score sampler walks the server cohort once per day and never a caller's", 
     // which is a server-selected source and therefore eligible for the sample.
     config: { whaleAddresses: cohortAddresses, leaderboardUrl: undefined, requestTimeoutMs: 1000 },
     hl: {
-      userFillsByTime: async () => {
+      userFills: async () => {
         fillsCalls++;
         return [];
       },
@@ -666,7 +667,7 @@ test("score sampler walks the server cohort once per day and never a caller's", 
     store: { cohort: { get: () => null }, scores },
   } as unknown as ToolContext;
 
-  const sampler = new ScoreSampler(ctx);
+  const sampler = new ScoreSampler(ctx, 0);
 
   const first = await sampler.runOnce(now);
   assert.equal(first.skipped, false);
@@ -1107,7 +1108,7 @@ test("alert engine resolves due score outcomes with no alerts and no due signals
     scores,
   } as unknown as Warehouse;
   const hl = {
-    userFillsByTime: async () => [{ closedPnl: "125.5" }, { closedPnl: "-25.5" }],
+    portfolio: async () => [["perpMonth", { pnlHistory: [[0, "0.0"], [5 * day, "100"]] }]],
   } as unknown as HyperliquidClient;
   const engine = new AlertEngine(hl, store, {} as SignalSigner, {} as ToolContext);
 
@@ -1284,7 +1285,7 @@ test("whale_net_flip does not fire when a cohort wallet failed to load", async (
   // The cohort was net long (the whale), last seen with sign +1.
   const alert: AlertRecord = {
     id: "w", subject: "s", type: "whale_net_flip", params: { coin: "BTC", cohort: [whale, minnow] },
-    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: 1 }, createdAt: 0,
+    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: 1, cohort: shortHash([whale, minnow].join(",")) }, createdAt: 0,
   };
   const recorded: unknown[] = [];
   const store = {
@@ -1317,18 +1318,15 @@ test("whale_net_flip does not fire when a cohort wallet failed to load", async (
 function partialCohortCtx() {
   const whale = "0x3333333333333333333333333333333333333333";
   const minnow = "0x4444444444444444444444444444444444444444";
-  const cohortKey = shortHash([whale, minnow].sort().join(","));
-  const snapshots = new InMemorySnapshotStore();
-  const hourAgo = Date.now() - 3_600_000;
-  snapshots.record("whaleFlow", `BTC:${cohortKey}`, { netNtlUsd: 540_000 }, hourAgo);
-  snapshots.record("whalePositions", `BTC:${cohortKey}`, { netNtlUsd: 540_000 }, hourAgo);
+  const walletPositions = new WalletPositionStore(new BetterSqlite3(":memory:"));
+  walletPositions.record(whale, "", { BTC: { szi: 10, ntlUsd: 600_000 } }, Date.now() - 3_600_000);
   const hl = {
     clearinghouseState: async (address: string) => {
       if (address === whale) throw new Error("429 Too Many Requests");
       return walletWithBtc(-1);
     },
   };
-  return { cohort: [whale, minnow], ctx: { hl, snapshots, store: { cohort: { get: () => null } } } as unknown as ToolContext };
+  return { cohort: [whale, minnow], ctx: { hl, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext };
 }
 
 test("hl_whale_flow_alerts reports no flow from a partially loaded cohort", async () => {
@@ -1428,7 +1426,7 @@ test("a paid hl_smart_money_score call does not make the daily calibration sampl
   const ctx = {
     config: { whaleAddresses: cohortAddresses, leaderboardUrl: undefined, requestTimeoutMs: 1000 },
     hl: {
-      userFillsByTime: async () => [],
+      userFills: async () => [],
       clearinghouseState: async () => walletWithBtc(1),
     },
     store: { cohort: { get: () => null }, scores },
@@ -1436,7 +1434,7 @@ test("a paid hl_smart_money_score call does not make the daily calibration sampl
 
   // A caller asks for the top 3 over a 7-day lookback.
   await smartMoneyScore.run({ topN: 3, lookbackDays: 7 }, ctx);
-  const sample = await new ScoreSampler(ctx).runOnce(Date.now());
+  const sample = await new ScoreSampler(ctx, 0).runOnce(Date.now());
 
   assert.equal(sample.skipped, false, "the sampler, not a caller's query, decides what enters the calibration");
 });
@@ -1693,11 +1691,11 @@ test("fundingHistory pages past Hyperliquid's 500-entry response cap", async () 
 
 test("hl_trader_report flags history cut at Hyperliquid's 10,000 most recent fills", async () => {
   const fills = Array.from({ length: 10_000 }, (_, i) => ({
-    coin: "BTC", px: "60000", sz: "0.01", side: "B", time: i, closedPnl: i % 2 ? "5" : "-3", fee: "0.1", dir: "Close Long",
+    coin: "BTC", px: "60000", sz: "0.01", side: "B", time: i, closedPnl: i % 2 ? "5" : "-3", fee: "0.1", dir: "Close Long", oid: i,
   }));
   const ctx = { hl: { userFillsByTime: async () => fills } } as unknown as ToolContext;
 
-  const { data } = await traderReport.run({ address: "0x8888888888888888888888888888888888888888" }, ctx);
+  const { data } = await traderReport.run({ address: "0x8888888888888888888888888888888888888888", fullHistory: true }, ctx);
 
   assert.equal((data as { historyTruncated: boolean }).historyTruncated, true);
 });
@@ -2044,14 +2042,18 @@ test("hl_copy_wallet sizes from the master account's equity, not the empty agent
   assert.equal((data as { myEquityUsd: number }).myEquityUsd, 1_000_000);
 });
 
-test("server.json matches package.json for the MCP Registry", async () => {
+test("server.json, the lockfile and the server report package.json's version", async () => {
   const { readFileSync } = await import("node:fs");
+  const { SERVER_VERSION } = await import("../src/server-core.js");
+  const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
   const server = JSON.parse(readFileSync("server.json", "utf8"));
 
   // The registry checks the npm package's mcpName against server.json's name.
   assert.equal(server.name, pkg.mcpName);
   assert.equal(server.version, pkg.version);
+  assert.equal(SERVER_VERSION, pkg.version);
+  assert.deepEqual([lock.version, lock.packages[""].version], [pkg.version, pkg.version]);
   assert.equal(server.packages[0].identifier, pkg.name);
   assert.equal(server.packages[0].version, pkg.version);
   assert.ok(server.description.length <= 100, "the registry rejects descriptions over 100 characters");
@@ -2571,7 +2573,8 @@ function hip3WhaleCtx(xyzSzi = 1) {
     perpDexs: async () => [null, { name: "xyz" }],
     clearinghouseState: async (_user: string, dex?: string) => (dex === "xyz" ? walletWith("xyz:XYZ100", xyzSzi, "25000") : walletWithBtc(1)),
   });
-  return { hl, snapshots: new InMemorySnapshotStore(), store: { cohort: { get: () => null } } } as unknown as ToolContext;
+  const walletPositions = new WalletPositionStore(new BetterSqlite3(":memory:"));
+  return { hl, store: { cohort: { get: () => null }, walletPositions } } as unknown as ToolContext;
 }
 
 const WHALE = "0x1111111111111111111111111111111111111111";
@@ -2604,7 +2607,7 @@ test("whale tools over every dex cap the cohort so one call cannot spend the who
 test("whale flow on one HIP-3 dex does not report the cohort's main-dex coins as fully exited", async () => {
   const ctx = hip3WhaleCtx();
   // An hour ago the same cohort was scanned on the main dex and held BTC.
-  (ctx.snapshots as InMemorySnapshotStore).record("whaleFlow", `BTC:${shortHash(WHALE)}`, { netNtlUsd: 60_000 }, Date.now() - 3_600_000);
+  ctx.store.walletPositions.record(WHALE, "", { BTC: { szi: 1, ntlUsd: 60_000 } }, Date.now() - 3_600_000);
 
   const { data } = await whaleFlowAlerts.run({ dex: "xyz", cohort: [WHALE], thresholdUsd: 1_000, lookbackMinutes: 60 }, ctx);
 
@@ -2616,7 +2619,7 @@ test("whale flow on one HIP-3 dex does not report the cohort's main-dex coins as
 test("whale_net_flip on a HIP-3 coin fires from that dex's cohort positions", async () => {
   const alert: AlertRecord = {
     id: "h", subject: "s", type: "whale_net_flip", params: { coin: "xyz:XYZ100", cohort: [WHALE] },
-    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: -1 }, createdAt: 0,
+    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: -1, cohort: shortHash(WHALE) }, createdAt: 0,
   };
   const store = {
     alerts: { listActive: () => [alert], updateState: () => undefined, recordFired: () => undefined },
@@ -2656,7 +2659,7 @@ test("an unknown dex name is a clear error listing the known dexes, not an empty
 test("a whale alert on a delisted HIP-3 dex does not stop the same cohort's main-dex alerts", async () => {
   const alert = (id: string, coin: string): AlertRecord => ({
     id, subject: "s", type: "whale_net_flip", params: { coin, cohort: [WHALE] },
-    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: -1 }, createdAt: 0,
+    enabled: true, cooldownMinutes: 5, lastFiredAt: null, lastState: { sign: -1, cohort: shortHash(WHALE) }, createdAt: 0,
   });
   const store = {
     alerts: { listActive: () => [alert("gone", "gone:OLD"), alert("btc", "BTC")], updateState: () => undefined, recordFired: () => undefined },
@@ -2876,9 +2879,10 @@ test("hl_hip3_analytics filtered to one dex scans that exact dex, not its lowerc
 test("a wallet's score counts equity and positions on the HIP-3 dexes it traded, as its PnL does", async () => {
   const { analyzeAddress } = await import("../src/smartmoney/analyze.js");
   const fill = (coin: string, time: number) => ({ coin, px: "100", sz: "1", side: "B", time, dir: "Open Long", closedPnl: "0" });
+  const now = Date.now();
   const asked: Array<string | undefined> = [];
   const hl = {
-    userFillsByTime: async () => [fill("BTC", 1), fill("xyz:XYZ100", 2), fill("gone:OLD", 3)],
+    userFills: async () => [fill("BTC", now), fill("xyz:XYZ100", now), fill("gone:OLD", now)],
     clearinghouseState: async (_user: string, dex?: string) => {
       asked.push(dex);
       if (dex === "gone") return null; // a delisted dex answers null

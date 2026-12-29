@@ -1,7 +1,7 @@
 /**
  * Whale-cohort resolution, in priority order:
  *   1. `cohort` argument      — caller knows exactly which wallets they want
- *   2. auto-refreshed cohort  — persisted snapshot from the leaderboard job
+ *   2. auto-refreshed cohort  — persisted, ranked by WhaleTracker or the leaderboard job
  *   3. HL_WHALE_ADDRESSES     — manual fallback / override for the job
  *   4. direct leaderboard hit — last resort if the job hasn't run yet
  *

@@ -12,8 +12,8 @@
 
 export interface ScoredOutcome {
   score: number;
-  /** Realized PnL over the forward window (deposit-immune, from fills) divided by the
-   *  account value when sampled, so account size alone cannot correlate with it. */
+  /** Perp PnL over the forward window, realized and unrealized (deposit-immune, from the
+   *  wallet's PnL history), divided by the account value when sampled, so account size alone cannot correlate with it. */
   forwardReturn: number;
 }
 
@@ -33,6 +33,26 @@ export interface CalibrationReport {
    * same cherry-picking the track record exists to prevent.
    */
   verdict: "insufficient_data" | "inverted" | "no_evidence" | "weak_positive" | "positive";
+}
+
+/**
+ * PnL earned over [from, to] by a cumulative PnL history (oldest first), read
+ * between its points (~15h apart over a month). Null when the history does not
+ * reach both ends: an outcome is never extrapolated.
+ */
+export function pnlOverWindow(history: Array<[number, string]>, from: number, to: number): number | null {
+  const at = (t: number): number | null => {
+    const next = history.findIndex(([time]) => time >= t);
+    if (next < 0) return null;
+    const [t1, v1] = history[next];
+    if (t1 === t) return Number(v1);
+    if (next === 0) return null;
+    const [t0, v0] = history[next - 1];
+    return Number(v0) + ((Number(v1) - Number(v0)) * (t - t0)) / (t1 - t0);
+  };
+  const start = at(from);
+  const end = at(to);
+  return start === null || end === null ? null : end - start;
 }
 
 /** Fractional ranks with ties averaged (required for a correct Spearman). */

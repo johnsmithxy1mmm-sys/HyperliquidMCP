@@ -32,7 +32,21 @@ export class CohortStore {
         PRIMARY KEY (address)
       );
       CREATE INDEX IF NOT EXISTS idx_whale_cohort_rank ON whale_cohort(rank);
+      CREATE TABLE IF NOT EXISTS whale_candidates (address TEXT PRIMARY KEY);
     `);
+  }
+
+  /** Replace the wallets the cohort is picked from. Persisted so a restart during a leaderboard outage keeps the last pool. */
+  replaceCandidates(addresses: string[]): void {
+    this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM whale_candidates`).run();
+      const insert = this.db.prepare(`INSERT OR IGNORE INTO whale_candidates (address) VALUES (?)`);
+      for (const address of addresses) insert.run(address);
+    })();
+  }
+
+  candidates(): string[] {
+    return (this.db.prepare(`SELECT address FROM whale_candidates`).all() as Array<{ address: string }>).map((r) => r.address);
   }
 
   /** Atomically replace the cohort with a freshly ranked set. */

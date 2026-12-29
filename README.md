@@ -30,14 +30,14 @@ that attaches a builder code to orders.
 ### Premium (the differentiator — metered)
 | Tool | What it returns |
 |---|---|
-| `hl_whale_positions` | Aggregated cohort positioning by coin: net long/short, wavg entry, 1h/24h change |
-| `hl_whale_flow_alerts` | Recent large cohort position shifts above a USD threshold |
-| `hl_liquidation_map` | Liquidation clusters (notional-at-risk by distance from mark), nearest cascades |
+| `hl_whale_positions` | Aggregated cohort positioning by coin: net long/short, wavg entry, what the same wallets bought or sold over 1h/24h, full exits |
+| `hl_whale_flow_alerts` | Recent large cohort trades above a USD threshold (position size changes; a price move alone is not a flow) |
+| `hl_liquidation_map` | Liquidation clusters (notional-at-risk by distance from mark), nearest cascades, and which wallets it is built on |
 | `hl_funding_screener` | Every perp screened by annualized funding + cross-venue spreads |
 | `hl_hip3_analytics` | HIP-3 (builder-deployed / RWA / equity) perp metrics + external basis |
-| `hl_portfolio_risk` | Liquidation distance, effective leverage, concentration, stress scenarios, PnL Sharpe |
-| `hl_vault_screener` | Vaults by APR, max drawdown, Sharpe/Sortino, age, TVL, leader share |
-| `hl_trader_report` | Wallet breakdown: winrate, avg R, PnL curve, scalp/swing style, top coins |
+| `hl_portfolio_risk` | Liquidation distance, effective leverage, concentration, stress scenarios both ways (±5/±10/±20% by default, or your own shifts) with the worst one named (for a short, a rise), PnL Sharpe |
+| `hl_vault_screener` | Vaults by APR, max drawdown, Sharpe/Sortino, age, TVL (the vault's whole equity), leader share |
+| `hl_trader_report` | Wallet breakdown: winrate and avg R by order, PnL curve, scalp/swing style, top coins. Reads the latest 2,000 fills; `fullHistory: true` walks up to 10,000 |
 
 ### Agent-native (v0.3) — the differentiators
 | Tool | Tier | What it does |
@@ -49,14 +49,31 @@ that attaches a builder code to orders.
 | `hl_buy_pro` | paid ($29, x402) | **Buy 30 days of Pro** over x402 (USDC on Base): a new key, or the key in `X-API-Key` renewed (a free key is upgraded in place). Remote server only. |
 | `hl_signal_pubkey` | free | Ed25519 public key to independently **verify** any signal's authenticity + timestamp. |
 | `hl_admin_stats` | free (own gate) | **Operator only** — requires `adminSecret` matching `HYPERSIGNAL_ADMIN_SECRET`. Per-key usage this billing period, top tools, active alerts, signal track record, x402 payment counts. |
-| `hl_smart_money_score` | premium | Rank a cohort by a **smart-money screening score** (risk-adjusted perf + winrate + reward/risk + size + activity) with behavioral **labels** (whale, sharp, scalper, market_maker_like, high_conviction, …). A descriptive screener over past results — see `hl_score_calibration` before treating it as a forecast. |
-| `hl_score_calibration` | free | **Out-of-sample evidence** for the smart-money score: Spearman rank correlation between score and the realized forward return each wallet went on to earn (forward PnL over account value when sampled), p-value, and mean forward return per score quartile. Free on purpose — a claim about predictive power should be checkable before you pay for it. The server scores its own cohort daily, so this fills in whether or not anyone is calling the paid tool. |
+| `hl_smart_money_score` | premium | Rank a cohort by a **smart-money screening score** (risk-adjusted perf + winrate + reward/risk + size + activity) with behavioral **labels** (whale, sharp, scalper, market_maker_like, high_conviction, …). The server's own whales are profiled daily in the background (each row carries the profile's age); up to 8 other wallets are analyzed per call and the answer says how many were left out. A descriptive screener over past results — see `hl_score_calibration` before treating it as a forecast. |
+| `hl_score_calibration` | free | **Out-of-sample evidence** for the smart-money score: Spearman rank correlation between score and the return each wallet went on to earn over the next 30 days (perp PnL, realized and unrealized, over account value when sampled), p-value, and mean forward return per score quartile. Free on purpose — a claim about predictive power should be checkable before you pay for it. The server scores its own cohort daily, so this fills in whether or not anyone is calling the paid tool. Observations start with v1.17.0, which changed how trades and outcomes are measured. |
 | `hl_coordination_scan` | premium | Find wallets holding near-identical exposure (cosine similarity) — likely the **same entity / copy-bot / coordinated group**; returns clusters + strongest pairs. |
 | `hl_polymarket_divergence` | premium | Compare **Polymarket** price-threshold odds against the probability implied by Hyperliquid price + realized vol — a cross-market mispricing edge no other MCP offers. Also audits the market's own price ladder for **logically impossible orderings** (a further threshold priced above a nearer one), collapses duplicate contract listings, reports each estimate's **volatility-sensitivity range**, and flags extreme tails where a diffusion model is blind to jump risk. |
 
 Every emitted signal is **cryptographically signed** and scored against forward price — a track record that can't be cherry-picked. Persistence (alerts, positioning snapshots, signals) is SQLite-backed and survives restarts.
 
 **Public proof, no key needed:** the hosted server runs its own standing alerts (funding extremes on the top 10 perps by open interest, whale-cohort flips on BTC/ETH) and publishes their track record together with the score calibration and the signing key at [`/track-record`](https://hypersmash.fly.dev/track-record) ([JSON](https://hypersmash.fly.dev/track-record.json)). The same data is available to MCP clients as resources (`hypersignal://about`, `://track-record`, `://calibration`, `://signal-pubkey`), plus three prompts: `whale_briefing`, `wallet_risk_check`, `funding_carry_scan`.
+
+### Whose positions the whale tools read
+
+By default, the 60 wallets with the largest open positions: their peak total notional over the last 24 hours,
+so a whale that closed everything an hour ago is still there and its exit shows. The server takes them from a
+pool of about 300 leaderboard wallets (largest, most profitable, most active) plus `HL_WHALE_ADDRESSES`, records
+the pool's main-dex positions every 15 minutes and re-ranks hourly. Any tool also accepts your own `cohort`.
+
+Changes compare the same wallets then and now: the answer carries how many were compared and the real age of the
+baseline. Until a snapshot is old enough the change is `null` with a note, not 0. For HIP-3 dexes and for wallets
+you pass in, positions are recorded only when the tool is called (`snapshots: "on_call"`).
+
+### Alert delivery by webhook
+
+Fired alerts can be POSTed to your https URL. Addresses inside a private network are refused, in IPv6 spellings
+too, and the address is checked before every attempt. A network error, 5xx, 408 or 429 is retried, up to 3 attempts;
+other 3xx/4xx answers are not. Every failure is logged with the host, status and attempt number only.
 
 ### Trading (optional, **local stdio only**, builder code, maximum warnings)
 | Tool | What it does |
@@ -83,8 +100,8 @@ turn it on after a testnet run. Copy-trading mirrors main-dex positions only.
 
 ## Try it on the hosted server
 
-Nothing to install. Free tools work without a key. For the premium tools, call `hl_request_free_key`
-once: it returns a key with 100 premium calls a month, no signup.
+Nothing to install. Free tools work without a key, and so do 5 trial calls of the read-only premium tools a
+month. After that, call `hl_request_free_key` once: it returns a key with 100 premium calls a month, no signup.
 
 Claude Code:
 ```bash
@@ -96,7 +113,7 @@ Cursor (`.cursor/mcp.json`):
 { "mcpServers": { "hypersignal": { "url": "https://hypersmash.fly.dev/mcp", "headers": { "X-API-Key": "<your key>" } } } }
 ```
 
-Without a key the free tools still work; add the key after `hl_request_free_key` has issued one.
+Without a key the free tools and the trial calls still work; add the key after `hl_request_free_key` has issued one.
 
 ---
 
@@ -149,19 +166,23 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
 
 | Tier | Limit | Price |
 |---|---|---|
-| anonymous (no key) | free tools only | — |
+| anonymous (no key) | free tools + 5 trial premium calls/month | — |
 | free key | 100 premium calls/month | $0 |
 | pro key | unlimited premium calls | $29 per 30 days |
 | x402 pay-per-call | per premium call | $0.01 USDC on Base |
 
 **How to get each**
+- **Trial:** just call a read-only premium tool without a key. 5 calls per calendar month (UTC) per IP address;
+  each answer says how many you have used. Alerts and `hl_buy_pro` are not included. A call that fails on our side is not counted.
 - **Free key:** call `hl_request_free_key`. Instant, no signup.
-- **x402 pay-per-call:** on the hosted server a premium call without a key answers with x402 payment
-  requirements (0.01 USDC on Base, exact scheme); an x402-capable client signs the payment, retries with
-  the `X-PAYMENT` header, and the call runs. The payment is settled only after the tool has delivered,
+- **x402 pay-per-call:** on the hosted server a premium call with no key, trial or quota left answers with x402 v2
+  payment requirements (0.01 USDC on Base, exact scheme) in `structuredContent`; an x402-capable client signs
+  the payment and repeats the call with it in `_meta["x402/payment"]`, and the receipt comes back in
+  `_meta["x402/payment-response"]`. Older x402 v1 clients still work: their requirements are in the `x402`
+  field and the payment goes in the `X-PAYMENT` header. The payment is settled only after the tool has delivered,
   so a failed call costs nothing.
 - **Pro:** call `hl_buy_pro`. It answers with x402 payment requirements ($29 in USDC on Base); an
-  x402-capable client pays and retries with the `X-PAYMENT` header, and the answer carries your Pro key,
+  x402-capable client pays the same way as per call, and the answer carries your Pro key,
   valid for 30 days (shown once: keep it). Call it again with your key in `X-API-Key` to add 30 days
   to its end; a free key is upgraded in place and keeps its alerts. The key is activated before the
   payment is settled and a renewal only after, so a payment that fails costs nothing. Payments are final,
@@ -178,7 +199,25 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
   end date, and every purchase is recorded in `pro_purchases`. Usage counters are per key, per month. A key removed from
   these lists is revoked on the next start, as long as at least one key stays listed: two empty
   lists read as a lost secret and revoke nothing.
-- **x402:** when a request has no key/quota and `X402_ENABLED=true`, premium tools return an x402
+- **Trial calls:** `HL_TRIAL_CALLS` (default 5 a month per IP, 0 turns them off), with a server-wide cap of 5,000 a
+  month. IPs are stored only as hashes. Behind a proxy set `TRUST_PROXY=true`, or all clients share one allowance.
+- **Whale cohort:**
+
+  | Variable | Default | What it does |
+  |---|---|---|
+  | `HL_LEADERBOARD_URL` | unset | Source of the candidate pool (unofficial endpoint). Unset: only `HL_WHALE_ADDRESSES` are tracked; with neither, callers must pass `cohort`. |
+  | `HL_WHALE_ADDRESSES` | empty | Wallets always tracked and considered for the cohort, comma-separated. |
+  | `HL_COHORT_STRATEGY` | `openPositions` | `accountValue`, `pnlMonth` or `pnlAllTime` pick the cohort by the leaderboard instead. |
+  | `HL_COHORT_SIZE` | 60 | Wallets in the cohort. |
+  | `HL_COHORT_MIN_EQUITY` | 50000 | Smallest account (USD) taken from the leaderboard. |
+  | `HL_COHORT_REFRESH_MIN` | 60 | How often the leaderboard is read, minutes (at least 15). |
+  | `HL_WHALE_SNAPSHOT_MIN` | 15 | How often positions are recorded, minutes (5 to 60). |
+
+  Snapshots are kept in full for 26 hours, then one per wallet per day for 90 days.
+- **Score calibration:** `HL_SCORE_SAMPLE_SIZE` (default 60, the whole cohort), `HL_SCORE_SAMPLE_INTERVAL_HOURS` (24),
+  `HL_SCORE_SAMPLE_DELAY_SEC` (300), `HL_SCORE_SAMPLE_ENABLED` (true). The same daily pass fills the profiles
+  `hl_smart_money_score` serves.
+- **x402:** when a request has no key, trial or quota left and `X402_ENABLED=true`, premium tools return an x402
   payment-required response with requirements; after facilitator verification+settlement the call
   runs. Without a facilitator it fails closed (never fabricates a payment).
 - **Apify:** `apify-actor/` re-exports the best-selling premium tools as a pay-per-event Actor.

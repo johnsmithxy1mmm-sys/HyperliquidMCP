@@ -12,6 +12,7 @@ import { ExecutionRunner } from "./execution/runner.js";
 import { getDb } from "./billing/db.js";
 import { AlertEngine } from "./alerts/engine.js";
 import { CohortRefresher } from "./hl/cohortRefresh.js";
+import { WhaleTracker } from "./hl/whaleTracker.js";
 import { ScoreSampler } from "./smartmoney/scoreSampler.js";
 import type { Tier, ToolContext } from "./tools/registry.js";
 import { log } from "./logger.js";
@@ -29,11 +30,13 @@ async function main(): Promise<void> {
 
   const server = buildServer(core, { tiers, mode: "stdio", subject: "local", trading, execution });
 
-  // Keeps the whale cohort current (no-op unless HL_LEADERBOARD_URL is set).
-  new CohortRefresher(config, core.store.cohort).start();
+  // Keeps the pool of whale candidates current (no-op unless HL_LEADERBOARD_URL is set).
+  const poolReady = new CohortRefresher(config, core.store.cohort).start();
 
   // Standing-alert engine (evaluates local alerts + builds the track record).
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
+  // Position snapshots every 15 minutes, and the cohort ranked from them.
+  new WhaleTracker(cohortCtx).start(poolReady);
   new AlertEngine(core.hl, core.store, core.signer, cohortCtx).start();
 
   // Daily score sample for the local calibration record. The first pass is

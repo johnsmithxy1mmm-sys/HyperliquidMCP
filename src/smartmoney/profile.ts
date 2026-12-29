@@ -5,11 +5,13 @@
  */
 import type { UserFill } from "../hl/types.js";
 import type { NormalizedAccount } from "../hl/account.js";
-import { num, round, sharpe } from "../core/format.js";
+import { num, round } from "../core/format.js";
+import { closedOrders, tradeStats, type RecentFills } from "./trades.js";
 
 export interface TraderProfile {
   address: string;
   accountValue: number;
+  /** Orders, opening ones included. */
   tradeCount: number;
   closedTrades: number;
   winratePct: number;
@@ -20,19 +22,12 @@ export interface TraderProfile {
   distinctCoins: number;
   topConcentrationPct: number; // largest current position share of book (0..1)
   longShortBalance: number; // 0 = one-sided, 1 = perfectly balanced
+  /** Only the latest fills of the window were available. */
+  historyTruncated: boolean;
 }
 
-export function buildTraderProfile(address: string, fills: UserFill[], account: NormalizedAccount): TraderProfile {
-  const sorted = [...fills].sort((a, b) => a.time - b.time);
-  const closed = sorted.filter((f) => num(f.closedPnl) !== 0);
-  const wins = closed.filter((f) => num(f.closedPnl) > 0);
-  const losses = closed.filter((f) => num(f.closedPnl) < 0);
-  const avgWin = wins.length ? wins.reduce((a, f) => a + num(f.closedPnl), 0) / wins.length : 0;
-  const avgLoss = losses.length ? Math.abs(losses.reduce((a, f) => a + num(f.closedPnl), 0) / losses.length) : 0;
-  const realizedPnl = closed.reduce((a, f) => a + num(f.closedPnl), 0);
-  const winratePct = closed.length ? (wins.length / closed.length) * 100 : 0;
-  const avgR = avgLoss > 0 ? round(avgWin / avgLoss, 3) : null;
-  const pnlSharpe = closed.length >= 2 ? sharpe(closed.map((f) => num(f.closedPnl))) : null;
+export function buildTraderProfile(address: string, { fills: sorted, truncated }: RecentFills, account: NormalizedAccount): TraderProfile {
+  const stats = tradeStats(closedOrders(sorted));
 
   const distinctCoins = new Set(sorted.map((f) => f.coin)).size;
 
@@ -48,16 +43,17 @@ export function buildTraderProfile(address: string, fills: UserFill[], account: 
   return {
     address,
     accountValue: account.accountValue,
-    tradeCount: sorted.length,
-    closedTrades: closed.length,
-    winratePct: round(winratePct, 2),
-    avgR,
-    realizedPnl: round(realizedPnl, 2),
-    pnlSharpe,
+    tradeCount: new Set(sorted.map((f) => `${f.coin}:${f.oid}`)).size,
+    closedTrades: stats.closedTrades,
+    winratePct: stats.winratePct,
+    avgR: stats.avgR,
+    realizedPnl: stats.realizedPnl,
+    pnlSharpe: stats.pnlSharpe,
     avgHoldMinutes: estimateHoldMinutes(sorted),
     distinctCoins,
     topConcentrationPct,
     longShortBalance,
+    historyTruncated: truncated,
   };
 }
 

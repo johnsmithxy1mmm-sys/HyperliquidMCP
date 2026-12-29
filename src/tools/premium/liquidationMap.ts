@@ -31,6 +31,9 @@ export const liquidationMap: ToolDef = {
   outputSchema: {
     coin: z.string(),
     markPx: z.number(),
+    source: z.string(),
+    cohortAgeSeconds: z.number().nullable(),
+    walletsRequested: z.number(),
     walletsQueried: z.number(),
     positionsConsidered: z.number(),
     totalNotionalAtRiskUsd: z.number(),
@@ -109,11 +112,15 @@ export const liquidationMap: ToolDef = {
 
     return {
       summary:
-        `${market.coin} liq map (mark $${round(mark, 6)}, ${considered} positions from ${accounts.length} wallets): ` +
+        `${market.coin} liq map (mark $${round(mark, 6)}, ${considered} positions, ` +
+        `${accounts.length}/${cohort.addresses.length} wallets loaded, source=${cohort.source}): ` +
         `$${round(totalNotional, 0)} at risk within ±${maxDistancePct}%.`,
       data: {
         coin: market.coin,
         markPx: round(mark, 6),
+        source: cohort.source,
+        cohortAgeSeconds: cohort.ageSeconds ?? null,
+        walletsRequested: cohort.addresses.length,
         walletsQueried: accounts.length,
         positionsConsidered: considered,
         totalNotionalAtRiskUsd: round(totalNotional, 2),
