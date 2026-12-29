@@ -211,6 +211,40 @@ export function monthlyTotal(database: Database.Database, keyHash: string, perio
   return row.total;
 }
 
+/** Usage-counter ids of keyless trial callers: this prefix plus a hashed IP. Never rows in api_keys. */
+export const TRIAL_PREFIX = "trial:";
+
+/**
+ * Count one trial call if both the caller's and the server-wide monthly
+ * allowance have room. One transaction, so parallel calls cannot overshoot.
+ * Returns the caller's new total, or undefined when nothing is left.
+ */
+export function takeTrialCall(
+  database: Database.Database,
+  trialId: string,
+  period: string,
+  tool: string,
+  limits: { perCaller: number; total: number },
+): number | undefined {
+  const tx = database.transaction(() => {
+    if (monthlyTotal(database, trialId, period) >= limits.perCaller) return undefined;
+    // A key range, not LIKE: it can use the primary key.
+    const all = database
+      .prepare(
+        `SELECT COALESCE(SUM(count),0) AS total FROM usage_counters
+         WHERE key_hash >= 'trial:' AND key_hash < 'trial;' AND period = ?`,
+      )
+      .get(period) as { total: number };
+    if (all.total >= limits.total) return undefined;
+    return incrementUsage(database, trialId, period, tool);
+  });
+  return tx.immediate();
+}
+
+export function hasPaymentId(database: Database.Database, paymentId: string): boolean {
+  return database.prepare(`SELECT 1 FROM x402_payments WHERE payment_id = ?`).get(paymentId) !== undefined;
+}
+
 /** Returns true if the payment id is new (and records it); false if already consumed. */
 export function consumePaymentId(database: Database.Database, paymentId: string): boolean {
   try {

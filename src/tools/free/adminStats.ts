@@ -44,14 +44,16 @@ export const adminStats: ToolDef = {
   outputSchema: {
     period: z.string(),
     totalKeys: z.number(),
-    keys: z.array(z.record(z.any())),
-    toolTotalsThisPeriod: z.array(z.record(z.any())),
+    keys: z.array(z.record(z.string(), z.any())),
+    toolTotalsThisPeriod: z.array(z.record(z.string(), z.any())),
     totalCallsThisPeriod: z.number(),
+    trialCallsThisPeriod: z.number(),
+    trialClientsThisPeriod: z.number(),
     x402PaymentsTotal: z.number(),
     x402PaymentsLast30d: z.number(),
     activeAlerts: z.number(),
-    alertsByType: z.array(z.record(z.any())),
-    trackRecord: z.array(z.record(z.any())),
+    alertsByType: z.array(z.record(z.string(), z.any())),
+    trackRecord: z.array(z.record(z.string(), z.any())),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   run: async (args, ctx) => {
@@ -73,6 +75,7 @@ export const adminStats: ToolDef = {
       summary:
         `${stats.totalKeys} key(s) on file, ${stats.totalCallsThisPeriod} premium call(s) in ${period}` +
         (topKey && topKey.callsThisPeriod > 0 ? `; busiest key ${topKey.keyHashPrefix}… (${topKey.callsThisPeriod} calls)` : "") +
+        `. Trial: ${stats.trialCallsThisPeriod} call(s) from ${stats.trialClientsThisPeriod} client(s) without a key` +
         `. ${active.length} active alert(s). x402: ${stats.x402PaymentsTotal} total payment(s), ${stats.x402PaymentsLast30d} in last 30d.`,
       data: { ...stats, activeAlerts: active.length, alertsByType, trackRecord },
     };

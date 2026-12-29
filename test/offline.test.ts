@@ -2962,21 +2962,20 @@ test("x402 advertises the token of the network it is on, not always the mainnet 
 });
 
 test("the test client signs an EIP-3009 payment the exact scheme accepts, bound to the right chain and token", async () => {
-  const { buildXPayment } = await import("../scripts/x402-test-payment.js");
+  const { buildPayment } = await import("../scripts/x402-test-payment.js");
   const { verifyTypedData } = await import("viem");
   const { privateKeyToAccount } = await import("viem/accounts");
   const account = privateKeyToAccount("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"); // Hardhat #0, test-only
   const requirement = {
-    network: "base-sepolia", maxAmountRequired: "10000", payTo: "0x000000000000000000000000000000000000beef",
+    scheme: "exact", network: "eip155:84532", amount: "10000", payTo: "0x000000000000000000000000000000000000beef",
     asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", maxTimeoutSeconds: 60, extra: { name: "USDC", version: "2" },
   };
   const now = 1_800_000_000_000;
 
-  const header = await buildXPayment(requirement, account, now, `0x${"11".repeat(32)}`);
+  const payment = await buildPayment(requirement, account, now, `0x${"11".repeat(32)}`);
 
-  const payment = JSON.parse(Buffer.from(header, "base64").toString("utf8"));
   const a = payment.payload.authorization;
-  assert.deepEqual([payment.x402Version, payment.scheme, payment.network], [1, "exact", "base-sepolia"]);
+  assert.deepEqual([payment.x402Version, payment.accepted], [2, requirement]);
   assert.deepEqual([a.from, a.to, a.value, a.validAfter, a.validBefore], [account.address, requirement.payTo, "10000", "0", "1800000060"]);
   const signedByPayer = await verifyTypedData({
     address: account.address,

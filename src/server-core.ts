@@ -43,7 +43,9 @@ export interface BuildServerOptions {
   authorize?: ToolContext["authorize"];
   trading?: TradingService;
   execution?: ExecutionRunner;
-  /** Client IP (http only) — bounds self-serve free-key issuance. */
+  /** The request carried an API key that is not valid (http only). */
+  keyRejected?: boolean;
+  /** Client IP (http only) — bounds self-serve free-key issuance and trial calls. */
   clientIp?: string;
   /** Billing service (http only) — self-serve free-key issuance. */
   billing?: BillingLike;
@@ -76,6 +78,7 @@ export function buildServer(core: Core, opts: BuildServerOptions): McpServer {
     authorize: opts.authorize ?? NO_AUTH,
     trading: opts.trading,
     execution: opts.execution,
+    keyRejected: opts.keyRejected,
     clientIp: opts.clientIp,
     billing: opts.billing,
     telegram: opts.telegram,

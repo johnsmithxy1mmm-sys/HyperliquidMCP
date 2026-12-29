@@ -22,7 +22,7 @@ export const getMarkets: ToolDef = {
     limit: z.number().int().min(1).max(200).default(50),
   },
   outputSchema: {
-    markets: z.array(z.record(z.any())),
+    markets: z.array(z.record(z.string(), z.any())),
     total: z.number(),
     offset: z.number(),
     limit: z.number(),

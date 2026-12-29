@@ -42,7 +42,7 @@ export const vaultScreener: ToolDef = {
   outputSchema: {
     screened: z.number(),
     unavailable: z.array(z.string()),
-    vaults: z.array(z.record(z.any())),
+    vaults: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

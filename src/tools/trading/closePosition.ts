@@ -18,8 +18,8 @@ export const closePosition: ToolDef = {
   outputSchema: {
     mode: z.string(),
     reason: z.string().optional(),
-    action: z.record(z.any()),
-    builderAttached: z.record(z.any()).nullable(),
+    action: z.record(z.string(), z.any()),
+    builderAttached: z.record(z.string(), z.any()).nullable(),
     agentAddress: z.string().optional(),
     response: z.any().optional(),
   },

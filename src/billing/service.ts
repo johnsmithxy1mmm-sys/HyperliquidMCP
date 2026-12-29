@@ -1,10 +1,11 @@
 /**
- * Billing service: turns a request's credentials (API key header and/or
- * X-PAYMENT header) into an `authorize(toolName)` gate for premium tools.
+ * Billing service: turns a request's credentials (API key, x402 payment, client
+ * IP) into an `authorize(toolName)` gate for premium tools.
  *
- * Order of checks: valid pro key -> unlimited; valid free key -> monthly quota;
- * otherwise x402 pay-per-call. On denial, throws PaymentRequiredError carrying
- * x402 requirements + upgrade guidance so the agent knows exactly what to do.
+ * Order of checks: a payment that was sent decides the call; then the key (pro
+ * unlimited, free by monthly quota); then, with no key at all, a trial call. On
+ * denial, throws PaymentRequiredError carrying x402 requirements + upgrade
+ * guidance so the agent knows exactly what to do.
  */
 import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -19,21 +20,45 @@ import {
   recordProPurchase,
   incrementUsage,
   decrementUsage,
+  takeTrialCall,
+  TRIAL_PREFIX,
   monthlyTotal,
   upsertKey,
   disableMissingBootstrapKeys,
   getFreeKeyGrant,
   countFreeKeyGrants,
   recordFreeKeyGrant,
+  type KeyRow,
 } from "./db.js";
-import { tierFor, TIERS, PRICING_URL, PRO_TERM_DAYS, type TierName } from "./tiers.js";
-import { buildPaymentRequirements, verifyPayment } from "./x402.js";
+import { tierFor, FREE_KEY_STEP, TIERS, PRICING_URL, PRO_TERM_DAYS, type TierName } from "./tiers.js";
+import { buildPaymentRequired, verifyPayment, type SettlementResponse } from "./x402.js";
+import { ipBucket } from "../core/clientIp.js";
 import { log } from "../logger.js";
 
 export interface RequestAuth {
   apiKey?: string;
+  /** The X-PAYMENT header (x402 v1). */
   xPayment?: string;
+  /** Meters trial calls; stored only as a hash. Without it there are none. */
+  clientIp?: string;
 }
+
+export interface AuthorizeOptions {
+  /** The call is a purchase at this price: only a payment covers it. */
+  priceUsdc?: number;
+  /** `_meta["x402/payment"]` of the call (x402 v2); wins over the X-PAYMENT header. */
+  payment?: unknown;
+  /** The tool may be served as a trial call. */
+  trialEligible?: boolean;
+}
+
+interface Charge {
+  refund: () => void;
+  settle?: () => Promise<SettlementResponse>;
+  notice?: string;
+}
+
+type KeyProblem = "no_api_key" | "invalid_api_key" | "key_expired" | "quota_exhausted";
 
 /** A Pro purchase worked out before payment; `commit` runs only after the payment has settled. */
 export interface ProPurchasePlan {
@@ -52,6 +77,17 @@ export interface ProPurchasePlan {
 
 const DAY_MS = 86_400_000;
 
+const DEFAULT_TRIAL_CALLS = 5;
+
+function trialCallsFromEnv(): number {
+  const raw = process.env.HL_TRIAL_CALLS?.trim();
+  const n = Number(raw);
+  return raw && Number.isInteger(n) && n >= 0 ? n : DEFAULT_TRIAL_CALLS;
+}
+
+/** Trial calls the whole server gives away in a month: IPs are cheap, our upstream budget is not. */
+const MAX_TRIAL_CALLS_TOTAL = 5_000;
+
 /** Ceiling on distinct self-serve fingerprints, so the grants table is bounded. */
 const MAX_SELF_SERVE_KEYS = 5_000;
 
@@ -62,10 +98,13 @@ export class BillingService {
   private readonly db: Database.Database;
   /** x402 is only operable with a payout address; otherwise it must stay off. */
   private readonly x402Ready: boolean;
+  /** Premium calls a month for a caller without a key (HL_TRIAL_CALLS); 0 = none. */
+  readonly trialCalls: number;
 
   constructor(private readonly config: Config) {
     this.db = getDb(config.dbPath);
     this.bootstrapKeysFromEnv();
+    this.trialCalls = trialCallsFromEnv();
     this.x402Ready = config.x402.enabled && Boolean(config.x402.payTo);
     if (config.x402.enabled && !this.x402Ready) {
       log.warn("x402 enabled but X402_PAY_TO is not set; x402 flow disabled (would pay to zero address)");
@@ -163,81 +202,110 @@ export class BillingService {
 
   /**
    * Build a per-request authorize() closure. It returns what it charged: a key's
-   * usage is counted now and refunded if the tool fails; an x402 payment is
-   * reserved now and settled only once the tool has delivered.
+   * or trial's usage is counted now and refunded if the tool fails; an x402
+   * payment is reserved now and settled only once the tool has delivered.
    */
-  authorizerFor(
-    auth: RequestAuth,
-  ): (toolName: string, opts?: { priceUsdc?: number }) => Promise<{ refund: () => void; settle?: () => Promise<void> } | undefined> {
-    return async (toolName: string, opts?: { priceUsdc?: number }) => {
+  authorizerFor(auth: RequestAuth): (toolName: string, opts?: AuthorizeOptions) => Promise<Charge> {
+    return async (toolName, opts = {}) => {
+      const payment = opts.payment !== undefined ? opts.payment : auth.xPayment;
       // A purchase is paid for over x402, whatever keys or quota the caller holds.
-      if (opts?.priceUsdc !== undefined) return this.purchaseCharge(auth, toolName, opts.priceUsdc);
+      if (opts.priceUsdc !== undefined) return this.purchaseCharge(payment, toolName, opts.priceUsdc);
+
+      // A payment that was sent decides the call: quietly using the key or a
+      // trial instead would hide from the payer that it was refused.
+      if (payment !== undefined && this.x402Ready) {
+        const paid = await this.paymentCharge(payment, toolName);
+        if ("refund" in paid) return paid;
+        const step = auth.apiKey ? "pay again, or retry without a payment to use your key" : FREE_KEY_STEP;
+        throw this.refusal(toolName, `the payment was not accepted (${paid.reason}).`, step, paid.reason);
+      }
 
       const keyRow = auth.apiKey ? getKey(this.db, this.hash(auth.apiKey)) : undefined;
-      const expiredAt = keyRow && !keyRow.disabled && keyRow.expiresAt !== null && keyRow.expiresAt <= Date.now() ? keyRow.expiresAt : undefined;
-      const renewHint =
-        expiredAt === undefined
-          ? ""
-          : ` Your Pro key expired on ${new Date(expiredAt).toISOString().slice(0, 10)}; renew it with hl_buy_pro ` +
-            `($${TIERS.pro.priceUsdMonth} USDC for ${PRO_TERM_DAYS} more days).`;
-      const tier = tierFor(keyRow && !keyRow.disabled && expiredAt === undefined ? keyRow.tier : "anonymous");
       const period = this.period();
-      const charge = (keyHash: string) => {
-        incrementUsage(this.db, keyHash, period, toolName);
-        return { refund: () => decrementUsage(this.db, keyHash, period, toolName) };
-      };
-
-      // Pro: unlimited (still counted for analytics).
-      if (tier.monthlyPremiumCalls === null && keyRow) {
-        return charge(keyRow.keyHash);
+      const problem = this.keyProblem(auth.apiKey, keyRow, period);
+      if (keyRow && !problem) {
+        incrementUsage(this.db, keyRow.keyHash, period, toolName);
+        return { refund: () => decrementUsage(this.db, keyRow.keyHash, period, toolName) };
       }
 
-      // Free key with remaining quota.
-      if (keyRow && tier.monthlyPremiumCalls !== null && tier.monthlyPremiumCalls > 0) {
-        const used = monthlyTotal(this.db, keyRow.keyHash, period);
-        if (used < tier.monthlyPremiumCalls) {
-          return charge(keyRow.keyHash);
+      const mayTry = Boolean(opts.trialEligible && auth.clientIp && this.trialCalls > 0);
+      if (problem === "no_api_key" && mayTry && auth.clientIp) {
+        const trialId = TRIAL_PREFIX + this.hash(ipBucket(auth.clientIp));
+        const limits = { perCaller: this.trialCalls, total: MAX_TRIAL_CALLS_TOTAL };
+        const used = takeTrialCall(this.db, trialId, period, toolName, limits);
+        if (used !== undefined) {
+          return {
+            refund: () => decrementUsage(this.db, trialId, period, toolName),
+            notice: `Trial call ${used} of ${this.trialCalls} this month, no key needed. To keep going, ${FREE_KEY_STEP}.`,
+          };
         }
       }
 
-      // Fall back to x402 pay-per-call.
-      if (this.x402Ready) {
-        const requirements = buildPaymentRequirements(this.config, toolName);
-        const result = await verifyPayment(this.config, this.db, auth.xPayment, requirements);
-        if (result.ok && result.charge) {
-          log.info("x402 payment verified and reserved", { toolName });
-          const { charge: payment } = result;
-          return { refund: () => payment.release(), settle: () => payment.settle() };
+      switch (problem) {
+        case "key_expired": {
+          const renew = `hl_buy_pro ($${TIERS.pro.priceUsdMonth} USDC for ${PRO_TERM_DAYS} more days)`;
+          const ended = new Date(keyRow?.expiresAt ?? 0).toISOString().slice(0, 10);
+          throw this.refusal(toolName, `your Pro key expired on ${ended}.`, `renew it with ${renew}`, problem);
         }
-        throw new PaymentRequiredError(
-          `Payment required for premium tool "${toolName}". ` +
-            `Pay per call via x402 (${this.config.x402.pricePerCallUsdc} ${this.config.x402.asset} on ${this.config.x402.network}) ` +
-            `or use a Pro key ($${TIERS.pro.priceUsdMonth}/mo unlimited; how to get one: ${PRICING_URL}).` +
-            renewHint,
-          { toolName, reason: result.reason, x402: requirements, upgrade: TIERS.pro.description },
-        );
+        case "quota_exhausted":
+          // No free key here: a re-issued one carries this month's usage over.
+          throw this.refusal(
+            toolName,
+            `this key's ${TIERS.free.monthlyPremiumCalls} free premium calls for the month are used up.`,
+            "upgrade to Pro, or wait for the next calendar month (UTC)",
+            problem,
+          );
+        case "invalid_api_key":
+          throw this.refusal(toolName, "the API key you sent is not valid (mistyped, replaced or revoked).", `check the key, or ${FREE_KEY_STEP}`, problem);
+        default:
+          throw this.refusal(
+            toolName,
+            mayTry ? "it needs an API key: this month's trial calls are used up." : "it needs an API key.",
+            FREE_KEY_STEP,
+            "no_api_key",
+          );
       }
-
-      // No key / quota and x402 disabled. The message MUST carry a usable next
-      // step: advertising a free tier with no way to obtain it is a dead end,
-      // and a dead end here is where every new user is lost.
-      const outOfQuota = Boolean(keyRow) && expiredAt === undefined;
-      throw new PaymentRequiredError(
-        expiredAt !== undefined
-          ? `Premium tool "${toolName}":${renewHint} How to pay: ${PRICING_URL}`
-          : outOfQuota
-          ? `Premium tool "${toolName}": this key's ${TIERS.free.monthlyPremiumCalls} free premium calls for the ` +
-            `month are used up. Pro is unlimited at $${TIERS.pro.priceUsdMonth}/mo; how to get it: ${PRICING_URL}`
-          : `Premium tool "${toolName}" needs an API key. Call hl_request_free_key to get one instantly — ` +
-            `it is free and grants ${TIERS.free.monthlyPremiumCalls} premium calls/month. ` +
-            `Then retry this call with the key in the X-API-Key header.`,
-        {
-          toolName,
-          tiers: TIERS,
-          nextStep: expiredAt !== undefined ? "renew_pro" : outOfQuota ? "upgrade_to_pro" : "call hl_request_free_key",
-        },
-      );
     };
+  }
+
+  /** Why the caller's key does not cover a premium call; undefined when it does. */
+  private keyProblem(apiKey: string | undefined, row: KeyRow | undefined, period: string): KeyProblem | undefined {
+    if (!apiKey) return "no_api_key";
+    if (!row || row.disabled) return "invalid_api_key";
+    if (row.expiresAt !== null && row.expiresAt <= Date.now()) return "key_expired";
+    const allowance = tierFor(row.tier).monthlyPremiumCalls;
+    // Pro (null) is unlimited, but still counted for analytics.
+    return allowance === null || monthlyTotal(this.db, row.keyHash, period) < allowance ? undefined : "quota_exhausted";
+  }
+
+  /**
+   * A refusal must carry a usable next step: advertising a free tier with no
+   * way to obtain it is a dead end, and that is where every new user is lost.
+   */
+  private refusal(toolName: string, why: string, nextStep: string, reason: string | undefined): PaymentRequiredError {
+    const { pricePerCallUsdc, asset, network } = this.config.x402;
+    return new PaymentRequiredError(
+      `Premium tool "${toolName}": ${why} Next step: ${nextStep}. ` +
+        `Pro is unlimited at $${TIERS.pro.priceUsdMonth}/mo; how to get it: ${PRICING_URL}` +
+        (this.x402Ready ? `. Or pay for this call alone over x402: ${pricePerCallUsdc} ${asset} on ${network}.` : ""),
+      {
+        ...(this.x402Ready ? buildPaymentRequired(this.config, toolName) : {}),
+        toolName,
+        reason,
+        nextStep,
+        tiers: TIERS,
+      },
+    );
+  }
+
+  /** Verify and reserve a payment; settled only once the tool has delivered. */
+  private async paymentCharge(payment: unknown, toolName: string, priceUsdc?: number): Promise<Charge | { reason?: string }> {
+    const requirements = buildPaymentRequired(this.config, toolName, priceUsdc).x402;
+    const result = await verifyPayment(this.config, this.db, payment, requirements);
+    if (!result.ok || !result.charge) return { reason: result.reason };
+    log.info("x402 payment verified and reserved", { toolName });
+    const { charge } = result;
+    return { refund: () => charge.release(), settle: () => charge.settle() };
   }
 
   /** The Pro price in USDC: the tier price unless the operator overrides it. */
@@ -246,24 +314,19 @@ export class BillingService {
   }
 
   /** x402 charge for a purchase: reserved now, settled once the tool has delivered. */
-  private async purchaseCharge(auth: RequestAuth, toolName: string, priceUsdc: number) {
+  private async purchaseCharge(payment: unknown, toolName: string, priceUsdc: number): Promise<Charge> {
     if (!this.x402Ready) {
       throw new ToolError(
         "purchases_unavailable",
         `Buying Pro here needs x402 payments, which this server does not have switched on. How to get Pro: ${PRICING_URL}`,
       );
     }
-    const requirements = buildPaymentRequirements(this.config, toolName, priceUsdc);
-    const result = await verifyPayment(this.config, this.db, auth.xPayment, requirements);
-    if (result.ok && result.charge) {
-      log.info("x402 payment verified and reserved", { toolName });
-      const { charge: payment } = result;
-      return { refund: () => payment.release(), settle: () => payment.settle() };
-    }
+    const paid = await this.paymentCharge(payment, toolName, priceUsdc);
+    if ("refund" in paid) return paid;
     throw new PaymentRequiredError(
       `${toolName} costs ${priceUsdc} ${this.config.x402.asset} on ${this.config.x402.network}, paid over x402. ` +
-        `Pay and retry with the X-PAYMENT header. How to pay: ${PRICING_URL}`,
-      { toolName, reason: result.reason, x402: requirements },
+        `Pay and retry with the payment in _meta["x402/payment"] (x402 v2) or the X-PAYMENT header (v1). How to pay: ${PRICING_URL}`,
+      { ...buildPaymentRequired(this.config, toolName, priceUsdc), toolName, reason: paid.reason },
     );
   }
 

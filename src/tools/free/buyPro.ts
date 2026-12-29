@@ -15,7 +15,8 @@ export const buyPro: ToolDef = {
     `Buy ${PRO_TERM_DAYS} days of Pro (unlimited premium calls) for $${TIERS.pro.priceUsdMonth} in USDC, paid over x402 on Base. ` +
     "Without an X-API-Key it issues a new Pro key; with one it renews that key (a free key is upgraded in place), " +
     `adding ${PRO_TERM_DAYS} days to its current end. The first call answers with the payment requirements; pay and retry ` +
-    "with the X-PAYMENT header. The payment is taken only once the key is ready. No automatic refunds. " +
+    'with the payment in _meta["x402/payment"] (x402 v2) or the X-PAYMENT header (v1). ' +
+    "The payment is taken only once the key is ready. No automatic refunds. " +
     "If the answer says the payment could not be confirmed, do not pay again: quote its reference. " +
     `How to pay: ${PRICING_URL}`,
   inputSchema: {},

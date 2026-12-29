@@ -29,7 +29,7 @@ export const hip3Analytics: ToolDef = {
   inputSchema: {
     dex: z.string().optional().describe("Filter to one builder dex by name (the part before ':' in market names)."),
     spotRefs: z
-      .record(z.number())
+      .record(z.string(), z.number())
       .optional()
       .describe("Optional map of coin symbol -> external spot price for basis calculation."),
     offset: z.number().int().min(0).default(0),
@@ -40,7 +40,7 @@ export const hip3Analytics: ToolDef = {
     dexsScanned: z.array(z.string()),
     dexsFailed: z.array(z.string()),
     dexsNotScanned: z.array(z.string()),
-    markets: z.array(z.record(z.any())),
+    markets: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
     disclaimer: z.string(),
   },

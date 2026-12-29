@@ -31,7 +31,7 @@ export const whalePositions: ToolDef = {
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
     asOf: z.number(),
-    coins: z.array(z.record(z.any())),
+    coins: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

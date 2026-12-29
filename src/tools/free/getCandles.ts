@@ -47,7 +47,7 @@ export const getCandles: ToolDef = {
   outputSchema: {
     coin: z.string(),
     interval: z.string(),
-    candles: z.array(z.record(z.any())),
+    candles: z.array(z.record(z.string(), z.any())),
     total: z.number(),
     nextOffset: z.number().nullable(),
   },

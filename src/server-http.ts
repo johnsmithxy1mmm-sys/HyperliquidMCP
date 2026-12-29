@@ -139,7 +139,7 @@ async function main(): Promise<void> {
   if (!envFlag("TRUST_PROXY")) {
     log.warn(
       "TRUST_PROXY is off: if this server sits behind Fly/Nginx/Caddy, all clients share one IP, " +
-        "so self-serve free keys will revoke each other. Set TRUST_PROXY=true when deployed behind a proxy.",
+        "so self-serve free keys will revoke each other and trial calls are shared. Set TRUST_PROXY=true when deployed behind a proxy.",
     );
   }
 
@@ -198,7 +198,8 @@ async function main(): Promise<void> {
       status: "ok",
       description: "Monetized MCP server for Hyperliquid analytics & signals.",
       endpoints: { health: "GET /healthz", mcp: `POST ${config.httpPath}`, trackRecord: "GET /track-record" },
-      hint: "Connect an MCP client to the /mcp endpoint (Streamable HTTP). Free tools need no key; premium tools require X-API-Key or x402.",
+      hint: "Connect an MCP client to the /mcp endpoint (Streamable HTTP). Free tools need no key; premium tools take X-API-Key or x402" +
+        (billing.trialCalls > 0 ? `, and give ${billing.trialCalls} trial calls a month without a key.` : "."),
       pricing: PRICING_URL,
     });
   });
@@ -206,8 +207,8 @@ async function main(): Promise<void> {
   app.post(config.httpPath, async (req: Request, res: Response) => {
     const apiKey = headerStr(req, "x-api-key") ?? bearer(req);
     const xPayment = headerStr(req, "x-payment");
-    const authorize = billing.authorizerFor({ apiKey, xPayment });
-    const subject = billing.subjectFor({ apiKey, xPayment });
+    const authorize = billing.authorizerFor({ apiKey, xPayment, clientIp: req.ip });
+    const subject = billing.subjectFor({ apiKey });
 
     // Stateless: fresh server + transport per request.
     const server = buildServer(core, {
@@ -217,6 +218,7 @@ async function main(): Promise<void> {
       mode: "http",
       subject,
       authorize,
+      keyRejected: apiKey !== undefined && subject === "anon",
       clientIp: req.ip,
       billing,
     });

@@ -42,7 +42,7 @@ export const whaleFlowAlerts: ToolDef = {
     walletsCappedTo: z.number().nullable(),
     lookbackMinutes: z.number(),
     baselineFound: z.boolean(),
-    alerts: z.array(z.record(z.any())),
+    alerts: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

@@ -89,7 +89,7 @@ export const listAlerts: ToolDef = {
   title: "List your standing alerts",
   description: "List the standing alerts registered under your API key, with their type, params, and last-fired time.",
   inputSchema: {},
-  outputSchema: { count: z.number(), alerts: z.array(z.record(z.any())) },
+  outputSchema: { count: z.number(), alerts: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   run: async (_args, ctx) => {
     const subject = requireOwner(ctx);
@@ -146,7 +146,7 @@ export const pollAlerts: ToolDef = {
       .optional()
       .describe("Acknowledge all events with id <= this value (from a previous reliable poll)."),
   },
-  outputSchema: { count: z.number(), acked: z.number(), events: z.array(z.record(z.any())) },
+  outputSchema: { count: z.number(), acked: z.number(), events: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   run: async (args, ctx) => {
     const subject = requireOwner(ctx);

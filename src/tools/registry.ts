@@ -7,7 +7,7 @@
  * individual tool files stay focused on logic.
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { ZodRawShape } from "zod";
+import { z, type ZodRawShape } from "zod";
 import type { Config } from "../config.js";
 import type { HyperliquidClient } from "../core/hlClient.js";
 import type { MidsFeed } from "../core/ws.js";
@@ -18,6 +18,8 @@ import type { TradingService } from "../trading/exchange.js";
 import type { ExecutionRunner } from "../execution/runner.js";
 import type { TelegramBot } from "../telegram/bot.js";
 import type { WebhookSender } from "../webhook/webhooks.js";
+import type { SettlementResponse } from "../billing/x402.js";
+import { FREE_KEY_STEP } from "../billing/tiers.js";
 import { ToolError } from "../core/errors.js";
 import { randomBytes } from "node:crypto";
 import { log } from "../logger.js";
@@ -34,10 +36,15 @@ export type Tier = "free" | "premium" | "trading";
  */
 export interface Charge {
   refund(): void;
-  settle?(): Promise<void>;
+  /** Resolves to the receipt the client gets in `_meta["x402/payment-response"]`. */
+  settle?(): Promise<SettlementResponse>;
+  /** Told to the client along with the answer (what is left of its trial calls). */
+  notice?: string;
 }
 
 export interface BillingLike {
+  /** Premium calls a month served without a key; 0 = none. */
+  readonly trialCalls?: number;
   issueFreeKey(fingerprint: string): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean };
   freeKeyUsage(fingerprint: string): number | null;
   assertProPurchasable(subject: string): void;
@@ -63,8 +70,10 @@ export interface ToolContext {
   /** Owner identity for per-subject resources (alerts). "local" in stdio. */
   subject: string;
   mode: "stdio" | "http";
+  /** The request carried an API key that is not valid (http mode). */
+  keyRejected?: boolean;
   /**
-   * Client IP, http mode only. Used solely to rate-bound self-serve free keys;
+   * Client IP, http mode only. Used solely to bound self-serve free keys and trial calls;
    * it is hashed before storage and never logged raw. Requires TRUST_PROXY
    * behind a reverse proxy, otherwise every client shares the proxy's address.
    */
@@ -79,7 +88,10 @@ export interface ToolContext {
    * Premium billing gate. Free/trading tools ignore it; premium tools await it
    * first. Returns what it charged, if anything.
    */
-  authorize: (toolName: string, opts?: { priceUsdc?: number }) => Promise<Charge | undefined>;
+  authorize: (
+    toolName: string,
+    opts?: { priceUsdc?: number; payment?: unknown; trialEligible?: boolean },
+  ) => Promise<Charge | undefined>;
   /** Present only in stdio mode when trading is enabled. */
   trading?: TradingService;
   /** Background execution runner (stdio trading only). */
@@ -145,11 +157,16 @@ export interface ToolDef {
  */
 function describeFor(def: ToolDef, ctx: ToolContext): string {
   if (def.tier !== "premium" || ctx.mode !== "http") return def.description;
-  return (
-    "[PREMIUM — needs an API key: call hl_request_free_key first for a free key, " +
-    "or pay per call via x402] " +
-    def.description
-  );
+  const access =
+    trialEligible(def) && ctx.billing?.trialCalls
+      ? `${ctx.billing.trialCalls} trial calls a month without a key, then call hl_request_free_key for a free key, `
+      : "needs an API key: call hl_request_free_key first for a free key, ";
+  return `[PREMIUM — ${access}or pay per call via x402] ${def.description}`;
+}
+
+/** A keyless caller may try what only reads and belongs to nobody. */
+function trialEligible(def: ToolDef): boolean {
+  return def.tier === "premium" && def.annotations.readOnlyHint === true && !def.requiresSubject && !def.payOnly;
 }
 
 /** Register a single tool onto the server, wrapping billing + error handling. */
@@ -160,27 +177,40 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
       title: def.title,
       description: describeFor(def, ctx),
       inputSchema: def.inputSchema,
-      ...(def.outputSchema ? { outputSchema: def.outputSchema } : {}),
+      // Declared loosely: SDK clients check errors and invoices against this schema
+      // too, and would throw instead of returning them. The strict check of a
+      // successful result is ours, below.
+      ...(def.outputSchema ? { outputSchema: z.looseObject(def.outputSchema).partial() } : {}),
       annotations: { title: def.title, ...def.annotations },
     },
     // The SDK validates args against inputSchema before calling us.
-    async (args: Record<string, unknown>, extra?: { signal?: AbortSignal }) => {
+    async (args: Record<string, unknown>, extra?: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
       let charge: Charge | undefined;
       let undo: (() => void) | undefined;
       let reference: string | undefined;
       try {
+        if (def.requiresSubject && ctx.keyRejected) {
+          throw new ToolError(
+            "auth_required",
+            `Tool "${def.name}": the API key you sent is not valid (mistyped, replaced or revoked). ` +
+              `Next step: check the key, or ${FREE_KEY_STEP}.`,
+            { reason: "invalid_api_key", nextStep: `check the key, or ${FREE_KEY_STEP}` },
+          );
+        }
         if (def.requiresSubject && (!ctx.subject || ctx.subject === "anon")) {
           throw new ToolError(
             "auth_required",
             `Tool "${def.name}" stores per-user state and requires an API key (X-API-Key header). ` +
-              `Pay-per-call x402 has no stable identity, so it cannot own alerts.`,
+              `Next step: ${FREE_KEY_STEP}. Pay-per-call x402 has no stable identity, so it cannot own alerts.`,
+            { reason: "no_api_key", nextStep: FREE_KEY_STEP },
           );
         }
+        const payment = extra?._meta?.["x402/payment"];
         if (def.payOnly) {
           def.payOnly.precheck?.(ctx);
-          charge = await ctx.authorize(def.name, { priceUsdc: def.payOnly.priceUsdc(ctx) });
+          charge = await ctx.authorize(def.name, { priceUsdc: def.payOnly.priceUsdc(ctx), payment });
         } else if (def.tier === "premium") {
-          charge = await ctx.authorize(def.name);
+          charge = await ctx.authorize(def.name, { payment, trialEligible: trialEligible(def) });
         }
         const { summary, data, onDelivered, onUndelivered, reference: ref } = await def.run(args ?? {}, ctx);
         undo = onUndelivered;
@@ -190,10 +220,15 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
         if (extra?.signal?.aborted) {
           throw new ToolError("cancelled", "The request was cancelled before its result was delivered; not charged.");
         }
+        // Checked before settling: a client that validates would drop this answer
+        // after paying for it.
+        const valid = def.outputSchema && z.object(def.outputSchema).safeParse(data);
+        if (valid && !valid.success) throw new Error(`result does not match its output schema: ${valid.error.message}`);
         // x402 settles only now that the tool has delivered; if settlement
         // fails, the result is withheld rather than given away.
+        let receipt: SettlementResponse | undefined;
         try {
-          await charge?.settle?.();
+          receipt = await charge?.settle?.();
         } catch (err) {
           if (reference && err instanceof ToolError) {
             log.error("payment for a purchase did not settle", { tool: def.name, reference, code: err.code });
@@ -216,8 +251,9 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
           );
         }
         return {
-          content: [{ type: "text" as const, text: summary }],
+          content: [{ type: "text" as const, text: charge?.notice ? `${summary}\n\n${charge.notice}` : summary }],
           structuredContent: data as Record<string, unknown>,
+          ...(receipt ? { _meta: { "x402/payment-response": receipt } } : {}),
         };
       } catch (err) {
         // A call that delivered nothing must not use up the caller's quota or money.
@@ -235,8 +271,10 @@ function toErrorResult(err: unknown, toolName: string) {
     const { bodyPreview, cause, ...details } = err.details ?? {};
     const payload = { error: err.code, message: err.message, ...details };
     log.warn("tool error", { tool: toolName, code: err.code, bodyPreview, cause });
+    // An x402 invoice: v2 clients that read only text expect its JSON there first.
+    const invoice = "accepts" in payload ? [{ type: "text" as const, text: JSON.stringify(payload) }] : [];
     return {
-      content: [{ type: "text" as const, text: `${err.message}` }],
+      content: [...invoice, { type: "text" as const, text: `${err.message}` }],
       structuredContent: payload,
       isError: true,
     };

@@ -20,7 +20,7 @@ export const getOpenOrders: ToolDef = {
   outputSchema: {
     address: z.string(),
     total: z.number(),
-    orders: z.array(z.record(z.any())),
+    orders: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
