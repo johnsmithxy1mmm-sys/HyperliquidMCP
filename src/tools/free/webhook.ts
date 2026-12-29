@@ -14,7 +14,8 @@ export const setWebhook: ToolDef = {
   title: "Set alert webhook",
   description:
     "POST this key's fired alerts to an https URL (public addresses only), up to 30 an hour. Each body is signed: " +
-    "header x-hypersignal-signature = sha256=HMAC-SHA256(secret, body). The secret is returned only once.",
+    "header x-hypersignal-signature = sha256=HMAC-SHA256(secret, body). Network errors, 408, 429 and 5xx are " +
+    "retried, up to 3 attempts. The secret is returned only once.",
   inputSchema: { url: z.string().describe("https URL that receives alert POSTs.") },
   outputSchema: { url: z.string(), secret: z.string() },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },

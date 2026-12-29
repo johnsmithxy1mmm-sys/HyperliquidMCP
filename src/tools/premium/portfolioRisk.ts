@@ -4,6 +4,9 @@ import { assertAddress, num, round, sharpe } from "../../core/format.js";
 import { normalizeAccount, accountStateFor, resolveDexArg } from "../../hl/account.js";
 import { ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
 
+/** Both directions: a short loses on a rise. */
+const DEFAULT_SHOCKS = [-0.05, -0.1, -0.2, 0.05, 0.1, 0.2];
+
 /**
  * Ready-made risk report for any address: per-position liquidation distance,
  * effective leverage, concentration, uniform price-shock stress scenarios, and
@@ -15,7 +18,7 @@ export const portfolioRisk: ToolDef = {
   title: "Portfolio risk report",
   description:
     "Risk report for a perp address: liquidation distance per position, effective leverage, concentration (HHI + " +
-    "largest position share), uniform stress scenarios (-5/-10/-20% and mirror), and Sharpe of realized PnL from " +
+    "largest position share), uniform stress scenarios (±5/10/20%), and Sharpe of realized PnL from " +
     "recent fills. " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
@@ -23,7 +26,7 @@ export const portfolioRisk: ToolDef = {
     dex: z.string().optional().describe("Perp dex: omit for the main dex, a HIP-3 builder dex name (e.g. 'xyz'), or 'all' for every dex."),
     shocks: z
       .array(z.number())
-      .default([-0.05, -0.1, -0.2])
+      .default(DEFAULT_SHOCKS)
       .describe("Price-shock fractions to stress test (applied uniformly across positions)."),
   },
   outputSchema: {
@@ -41,7 +44,7 @@ export const portfolioRisk: ToolDef = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   run: async (args, ctx) => {
     const address = assertAddress(String(args.address));
-    const shocks = (args.shocks as number[] | undefined)?.length ? (args.shocks as number[]) : [-0.05, -0.1, -0.2];
+    const shocks = (args.shocks as number[] | undefined)?.length ? (args.shocks as number[]) : DEFAULT_SHOCKS;
 
     const state = await accountStateFor(ctx.hl, address, await resolveDexArg(ctx.hl, args.dex));
     const acct = normalizeAccount(state);
@@ -101,12 +104,12 @@ export const portfolioRisk: ToolDef = {
       realizedPnlSharpe = null;
     }
 
-    const worst = stressScenarios[stressScenarios.length - 1];
+    const worst = [...stressScenarios].sort((a, b) => a.newEquityUsd - b.newEquityUsd)[0];
     return {
       summary:
         `Risk ${address.slice(0, 8)}…: equity $${equity}, eff. leverage ${effLeverage}x, ` +
         `concentration ${round(largestShare * 100, 1)}% in top position. ` +
-        (worst ? `Stress ${worst.shockPct}% → equity $${worst.newEquityUsd} (${worst.equityChangePct}%).` : ""),
+        (worst ? `Worst stress ${worst.shockPct > 0 ? "+" : ""}${worst.shockPct}% → equity $${worst.newEquityUsd} (${worst.equityChangePct}%).` : ""),
       data: {
         address,
         accountValue: equity,
