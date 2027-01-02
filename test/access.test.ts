@@ -164,7 +164,7 @@ test("a wrong key is called wrong by tools that need an owner too", async () => 
   assert.notEqual(wrong.structuredContent.message, none.structuredContent.message);
 });
 
-test("an expired Pro key and a used-up free key can still list and delete their own alerts, uncounted", async () => {
+test("an expired Pro key and a used-up free key can still list, read and delete their own alerts, uncounted", async () => {
   const billing = new BillingService(configWith(false));
   const alerts = new AlertStore(db);
   const ctx = { store: { alerts } } as unknown as Partial<ToolContext>;
@@ -172,6 +172,7 @@ test("an expired Pro key and a used-up free key can still list and delete their 
   const calls = (keyHash: string) => db.prepare(`SELECT COALESCE(SUM(count), 0) FROM usage_counters WHERE key_hash = ?`).pluck().get(keyHash);
   upsertKey(db, "someone-else", "free", "self-serve");
   const foreign = alerts.create("someone-else", "price_move", { coin: "BTC" }, 60);
+  const fire = (subject: string, message: string) => alerts.recordFired("alert", subject, Date.now(), message, {});
 
   for (const [name, reason] of [["manage-expired", "key_expired"], ["manage-used-up", "quota_exhausted"]]) {
     const { rawKey: apiKey } = billing.issueFreeKey(name);
@@ -183,17 +184,59 @@ test("an expired Pro key and a used-up free key can still list and delete their 
     const run = (toolName: string, args = {}) => caller({ apiKey }, tool(toolName), { ctx, args })();
 
     assert.equal((await run("hl_list_alerts")).structuredContent.count, 1);
+    const poll = async (args = {}) => (await run("hl_poll_alerts", args)).structuredContent;
+    const messages = (answer: any) => answer.events?.map((e: any) => e.message);
+    fire(keyHash, "first");
+    fire("someone-else", "foreign");
+    assert.deepEqual(messages(await poll({ reliable: true })), ["first"]);
+    const again = await poll({ reliable: true });
+    assert.deepEqual(messages(again), ["first"], "unacknowledged events come again");
+    assert.deepEqual(await poll({ reliable: true, ackThroughId: again.events[0].id + 1_000 }), { count: 0, acked: 1, events: [] });
+    fire(keyHash, "second");
+    assert.deepEqual(messages(await poll()), ["second"]);
+    assert.deepEqual(messages(await poll()), [], "a plain read delivers once");
     await run("hl_delete_alert", { id: foreign.id });
     assert.equal(alerts.list("someone-else").length, 1, "another key's alert stays");
     assert.notEqual((await run("hl_delete_alert", { id: own.id })).isError, true);
     assert.equal(alerts.list(keyHash).length, 0);
     assert.equal(calls(keyHash), before, "nothing was counted");
-    assert.equal(reasonOf(await run("hl_poll_alerts")), reason);
     assert.equal(reasonOf(await run("hl_create_alert", { type: "price_move", coin: "BTC" })), reason);
   }
-  for (const name of ["hl_list_alerts", "hl_delete_alert"]) {
-    assert.equal((await caller({}, tool(name), { ctx, args: { id: foreign.id } })()).structuredContent.error, "auth_required");
+  assert.deepEqual(alerts.pollUnacked("someone-else", 50, false).map((e) => e.message), ["foreign", "foreign"], "another key's events stay unread");
+
+  const [disabled, deleted] = ["manage-disabled", "manage-deleted"].map((name) => {
+    const { rawKey } = billing.issueFreeKey(name);
+    const keyHash = createHash("sha256").update(rawKey).digest("hex");
+    fire(keyHash, "unreachable");
+    return { rawKey, keyHash };
+  });
+  db.prepare(`UPDATE api_keys SET disabled = 1 WHERE key_hash = ?`).run(disabled.keyHash);
+  db.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(deleted.keyHash);
+  for (const name of ["hl_list_alerts", "hl_delete_alert", "hl_poll_alerts"]) {
+    for (const auth of [{}, { apiKey: disabled.rawKey }, { apiKey: deleted.rawKey }]) {
+      assert.equal((await caller(auth, tool(name), { ctx, args: { id: foreign.id } })()).structuredContent.error, "auth_required");
+    }
   }
+});
+
+test("a free key that only reads its alerts is in use: it is not released as idle", async () => {
+  const billing = new BillingService(configWith(false));
+  const alerts = new AlertStore(db);
+  const ctx = { store: { alerts } } as unknown as Partial<ToolContext>;
+  const keys = ["hl_poll_alerts", "hl_list_alerts", "idle"].map((name) => {
+    const { rawKey } = billing.issueFreeKey(`reads-${name}`, Date.now() - 90 * 86_400_000);
+    return { name, rawKey, keyHash: createHash("sha256").update(rawKey).digest("hex") };
+  });
+  for (const { name, rawKey } of keys.slice(0, 2)) {
+    const def = PREMIUM_TOOLS.find((t) => t.name === name) as ToolDef;
+    assert.notEqual((await caller({ apiKey: rawKey }, def, { ctx })()).isError, true);
+  }
+
+  releaseIdleFreeKeys(db);
+
+  const known = keys.map((k) => db.prepare(`SELECT 1 FROM api_keys WHERE key_hash = ?`).get(k.keyHash) !== undefined);
+  assert.deepEqual(known, [true, true, false]);
+  assert.equal(billing.freeKeyUsage("reads-hl_poll_alerts"), 0);
 });
 
 test("trial calls cover read-only premium tools without an owner; alerts and buying Pro are out", async () => {

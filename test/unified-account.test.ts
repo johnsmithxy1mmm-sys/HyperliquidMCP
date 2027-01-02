@@ -335,6 +335,15 @@ test("2.1, 2.2 portfolio margin: tokens with an ltv at their price, less the deb
   assert.doesNotMatch(text, /null/);
 });
 
+test("portfolio margin on one dex says that positions on the others are not shown", async () => {
+  const a = margined(undefined, LONGS);
+  const both = { ...a, dexs: { ...a.dexs, xyz: { positions: [{ ntl: 5_000_000, coin: "xyz:GOLD" }] } } };
+  for (const tool of [account, (x: Account, dex?: string) => risk(x, [-0.1], dex)]) {
+    for (const dex of [undefined, "xyz"]) assert.match((await tool(both, dex)).text, /other perp dexes.*not shown.*dex: "all"/, String(dex));
+    assert.doesNotMatch((await tool(both, "all")).text, /other perp dexes/);
+  }
+});
+
 test("2.3 portfolio margin: a price move changes the positions; what it does to the account is not claimed", async () => {
   const { data, text } = await risk(margined(undefined, LONGS));
 

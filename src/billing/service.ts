@@ -212,6 +212,11 @@ export class BillingService {
     return grant ? monthlyTotal(this.db, grant.keyHash, this.period()) : null;
   }
 
+  /** An uncounted call is still use: without this a key that only reads its alerts would be released as idle. */
+  markKeyUsed(keyHash: string): void {
+    markPaidCall(this.db, keyHash);
+  }
+
   /** Stable per-key owner id for per-subject resources (alerts). "anon" if no valid key. */
   subjectFor(auth: RequestAuth): string {
     if (!auth.apiKey) return "anon";

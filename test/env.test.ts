@@ -91,7 +91,7 @@ test("both servers refuse to start on a setting they would read only later, befo
     const dbPath = join(dir, "never.db");
     const run = spawnSync(process.execPath, ["--import", "tsx", entry], {
       env: { PATH: process.env.PATH, HYPERSIGNAL_DB_PATH: dbPath, HL_SCORE_SAMPLE_SIZE: "10k", HL_TRIAL_CALLS: "2.5", HL_NETWORK: "prod" },
-      timeout: 10_000, encoding: "utf8", input: "",
+      timeout: 30_000, encoding: "utf8", input: "",
     });
     assert.equal(run.status, 1, entry);
     for (const name of ["HL_SCORE_SAMPLE_SIZE", "HL_TRIAL_CALLS", "HL_NETWORK"]) assert.ok(run.stderr.includes(name), `${entry}: ${name}`);

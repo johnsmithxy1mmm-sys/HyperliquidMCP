@@ -54,6 +54,8 @@ export interface BillingLike {
     opts?: { presentedKeyHash?: string; network?: string },
   ): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean; carriedOver: KeyDataCounts | null };
   freeKeyUsage(fingerprint: string): number | null;
+  /** Notes an uncounted call, so that its key does not count as idle. */
+  markKeyUsed?(keyHash: string): void;
   assertProPurchasable(subject: string): void;
   planProPurchase(subject: string): {
     rawKey?: string;
@@ -229,6 +231,8 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
           charge = await ctx.authorize(def.name, { priceUsdc: def.payOnly.priceUsdc(ctx), payment });
         } else if (def.tier === "premium" && !def.unmetered) {
           charge = await ctx.authorize(def.name, { payment, trialEligible: trialEligible(def) });
+        } else if (def.unmetered) {
+          ctx.billing?.markKeyUsed?.(ctx.subject); // before run: reading events marks them delivered
         }
         const { summary, data, onDelivered, onUndelivered, reference: ref } = await runInCall(
           callContextFor(def, ctx, extra?.signal),

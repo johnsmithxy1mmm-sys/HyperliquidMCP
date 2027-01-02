@@ -157,6 +157,7 @@ export const deleteAlert: ToolDef = {
 export const pollAlerts: ToolDef = {
   name: "hl_poll_alerts",
   tier: "premium",
+  unmetered: true,
   requiresSubject: true,
   title: "Poll fired alerts",
   description:

@@ -107,6 +107,15 @@ async function dexList(ctx: ToolContext): Promise<string[]> {
   }
 }
 
+async function dexRows(ctx: ToolContext, dex: string): Promise<MarketRow[]> {
+  const [meta, ctxs] = await ctx.hl.metaAndAssetCtxsForDex(dex);
+  return meta.universe.flatMap((m, i) => {
+    const c = ctxs[i];
+    if (!m || !c || m.isDelisted === true) return [];
+    return [{ ...buildRow(m, c, i), coin: m.name.includes(":") ? m.name : `${dex}:${m.name}`, isHip3: true }];
+  });
+}
+
 async function collectHip3Rows(
   ctx: ToolContext,
   dexFilter: string | undefined,
@@ -124,25 +133,27 @@ async function collectHip3Rows(
   let dexNames = await dexList(ctx);
   if (dexFilter) dexNames = dexNames.filter((n) => n === dexFilter);
 
-  let failure: unknown;
-  for (const dex of dexNames.slice(0, MAX_DEXS)) {
-    try {
-      const [meta, ctxs] = await ctx.hl.metaAndAssetCtxsForDex(dex);
-      for (let i = 0; i < meta.universe.length; i++) {
-        const m = meta.universe[i];
-        const c = ctxs[i];
-        if (!m || !c || m.isDelisted === true) continue;
-        const row = buildRow(m, c, i);
-        const coin = m.name.includes(":") ? m.name : `${dex}:${m.name}`;
-        byCoin.set(coin, { ...row, coin, isHip3: true });
+  // All at once, MAX_DEXS at most: dexes that hang must not add up their deadlines.
+  const answers = await Promise.all(
+    dexNames.slice(0, MAX_DEXS).map(async (dex): Promise<{ dex: string; rows?: MarketRow[]; err?: unknown }> => {
+      try {
+        return { dex, rows: await dexRows(ctx, dex) };
+      } catch (err) {
+        rethrowUnlessSource(err);
+        log.warn("builder dex fetch failed", { dex, err: String(err) });
+        return { dex, err };
       }
-      dexsScanned.push(dex);
-    } catch (err) {
-      rethrowUnlessSource(err);
+    }),
+  );
+  let failure: unknown;
+  for (const { dex, rows, err } of answers) {
+    if (!rows) {
       failure = err;
-      log.warn("builder dex fetch failed", { dex, err: String(err) });
       dexsFailed.push(dex);
+      continue;
     }
+    for (const row of rows) byCoin.set(row.coin, row);
+    dexsScanned.push(dex);
   }
 
   if (dexsScanned.length === 0 && dexsFailed.length > 0) {

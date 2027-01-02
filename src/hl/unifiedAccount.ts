@@ -16,6 +16,8 @@ export type AccountMode = "standard" | "unified" | "portfolio_margin";
 export interface AccountEquity {
   mode: AccountMode;
   account: NormalizedAccount;
+  /** Positions of every dex are in `account`, not of one. */
+  allDexes: boolean;
   equity: number;
   withdrawable: number | null;
   availableAfterMaintenance: number | null;
@@ -57,10 +59,12 @@ export async function accountEquityFor(hl: AccountClient, address: string, dex?:
   ]);
   const state = states.length > 1 ? mergeStates(states) : states[0];
   const account = normalizeAccount(state);
+  const allDexes = dex === "all";
   if (mode === "standard") {
     return withRatios({
       mode,
       account,
+      allDexes,
       equity: num(state.marginSummary?.accountValue),
       withdrawable: num(state.withdrawable),
       availableAfterMaintenance: null,
@@ -84,7 +88,7 @@ export async function accountEquityFor(hl: AccountClient, address: string, dex?:
   const sum = (pick: (c: Collateral) => number): number => collateral.reduce((a, c) => a + pick(c) * usd(c.token), 0);
   const known = collateral.every((c) => c.available !== null);
   const availableAfterMaintenance = known ? sum((c) => c.available ?? 0) : null;
-  const common = { mode, account, availableAfterMaintenance, maintenanceMargin: num(state.crossMaintenanceMarginUsed), pools: collateral };
+  const common = { mode, account, allDexes, availableAfterMaintenance, maintenanceMargin: num(state.crossMaintenanceMarginUsed), pools: collateral };
 
   if (mode === "portfolio_margin") {
     return withRatios({
@@ -101,7 +105,7 @@ export async function accountEquityFor(hl: AccountClient, address: string, dex?:
     withdrawable: sum((c) => Math.max(0, c.total - c.hold)),
     portfolioMarginRatio: null,
     // Rounded: the difference of two large balances leaves noise around zero.
-    otherDexMarginReserved: dex === "all" ? 0 : known ? round(sum((c) => Math.max(0, c.total - (c.available ?? 0) - c.reservedHere)), 6) : null,
+    otherDexMarginReserved: allDexes ? 0 : known ? round(sum((c) => Math.max(0, c.total - (c.available ?? 0) - c.reservedHere)), 6) : null,
   });
 }
 
@@ -246,6 +250,8 @@ export function equityNote(e: AccountEquity): string {
   }
   if (e.mode === "portfolio_margin") {
     notes.push("Portfolio margin: equity is the collateral tokens less debt; other spot tokens are not counted.");
+    // The exchange does not say how much of the margin other dexes hold, so this is said whether they do or not.
+    if (!e.allDexes) notes.push('Positions on other perp dexes, if any, are not shown or counted in the leverage: pass dex: "all" to include them.');
   }
   const elsewhere = round(e.otherDexMarginReserved ?? 0, 2);
   if (elsewhere > 0) {

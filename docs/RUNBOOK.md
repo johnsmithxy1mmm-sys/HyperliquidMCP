@@ -42,11 +42,13 @@ cd $HOME\HyperliquidMCP-v1
 
 **2.1** 💻 API-ключи клиентов (это ваш «товар»; сделайте 3 Pro и 2 Free про запас):
 ```powershell
-node -e "for(let i=0;i<5;i++)console.log(require('crypto').randomBytes(24).toString('hex'))"
+node -e "for(let i=0;i<5;i++)console.log((i<3?'hs_pro_':'hs_free_')+require('crypto').randomBytes(24).toString('hex'))"
 ```
-> Комментарий: первые 3 строки пометьте как PRO, последние 2 — FREE (демо,
-> 100 премиум-вызовов/мес). Сервер хранит только SHA-256 хэши — потерянный
-> ключ восстановить нельзя, только выпустить новый.
+> Комментарий: первые 3 строки (`hs_pro_…`) — PRO, последние 2 (`hs_free_…`) —
+> FREE (демо, 100 премиум-вызовов/мес). Ключ — вся строка вместе с приставкой:
+> по ней журнал узнаёт ключ и скрывает его.
+> Сервер хранит только SHA-256 хэши — потерянный ключ восстановить нельзя,
+> только выпустить новый.
 
 **2.2** 💻 Ключ подписи сигналов (СТАБИЛЬНАЯ криптоличность вашего track record):
 ```powershell
@@ -197,7 +199,7 @@ npx @modelcontextprotocol/inspector
 В открывшемся UI: Transport = «Streamable HTTP», URL =
 `https://hypersmash.fly.dev/mcp`, в headers добавьте
 `X-API-Key: proключ1` → Connect → Tools.
-Откройте `evals/eval.xml` из репозитория и проверьте все 10 вопросов —
+Откройте `evals/eval.xml` из репозитория и проверьте все 11 вопросов —
 каждый должен сходиться с эталонным ответом.
 > Комментарий: это ваш приёмочный тест. Особо проверьте: hl_get_markets
 > (BTC есть), hl_get_orderbook ETH (bid<ask), hl_whale_positions (когорта
@@ -210,7 +212,7 @@ npx @modelcontextprotocol/inspector
 `hl_poll_alerts` → должно прийти событие с подписью. После проверки удалите
 алерт (`hl_delete_alert`) или оставьте как демо.
 
-**✅ Контроль:** 10/10 evals сходятся, алерт сработал и запишется в track
+**✅ Контроль:** 11/11 evals сходятся, алерт сработал и запишется в track
 record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч скоринга).
 
 ---
@@ -262,7 +264,7 @@ record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч
 
 **7.2** Процесс выдачи ключа (пока вручную, 2 минуты на клиента):
 1. Пришло письмо Stripe об оплате;
-2. 💻 сгенерируйте ключ: `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`;
+2. 💻 сгенерируйте ключ: `node -e "console.log('hs_pro_'+require('crypto').randomBytes(24).toString('hex'))"`;
 3. 💻 добавьте в секреты (СТАРЫЕ КЛЮЧИ СОХРАНЯЙТЕ в строке!):
    `fly secrets set --app hypersmash HYPERSIGNAL_PRO_KEYS="старый1,старый2,новый"`
    (машина перезапустится сама, ~30 сек);
@@ -441,7 +443,7 @@ fly apps restart hypersmash
 - [ ] 2. Секреты сгенерированы и сохранены (ключи, signing key, киты)
 - [ ] 3. flyctl установлен, app + volume созданы
 - [ ] 4. `fly secrets set` + `fly deploy --remote-only` → healthz = 1.18.0
-- [ ] 5. tools/list = 30, гейт без ключа, данные с ключом, 10/10 evals,
+- [ ] 5. tools/list = 30, гейт без ключа, данные с ключом, 11/11 evals,
         алерт сработал
 - [ ] 6. Свой Claude/Cursor подключён и работает
 - [ ] 7. Stripe-ссылка создана, процесс выдачи ключей отработан, Apify запушен

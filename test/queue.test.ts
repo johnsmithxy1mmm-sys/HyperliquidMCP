@@ -7,6 +7,8 @@ import { currentCall, runInCall } from "../src/core/callContext.js";
 import { HyperliquidClient } from "../src/core/hlClient.js";
 import { postJson } from "../src/core/http.js";
 import { getOrderbook } from "../src/tools/free/getOrderbook.js";
+import { hip3Analytics } from "../src/tools/premium/hip3Analytics.js";
+import { vaultScreener } from "../src/tools/premium/vaultScreener.js";
 import { registerTool, type ToolContext, type ToolDef } from "../src/tools/registry.js";
 
 type Body = Record<string, any>;
@@ -224,6 +226,141 @@ test("a load that a client with a short lane waits for too is not given up", asy
   await pass(5_000);
   assert.notEqual(joined.result?.isError, true);
   assert.ok(joined.result);
+});
+
+/** 1,000 units go out and client A has 470 light requests waiting. Returns what the background does with a load. */
+async function floodedByA(hl: HyperliquidClient) {
+  await hl.portfolio("0xfirst");
+  const flood = times(490 + 470, (i) => call(() => hl.l2Book(`A${i}`)));
+  await settle();
+  const outcome: { value?: string } = {};
+  const inBackground = () =>
+    void runInCall({ lane: "background" }, () => hl.l2Book("SHARED")).then(() => { outcome.value = "ok"; }, (e) => { outcome.value = e.code; });
+  return { flood, outcome, inBackground };
+}
+const crowd = (hl: HyperliquidClient) => times(40, (i) => call(() => hl.l2Book(`B${i}`), { subject: `client-${i}` }));
+
+for (const [order, aFirst, aLeaves] of [
+  ["the background, then the client", false, false],
+  ["the client, then the background", true, false],
+  ["the client, which leaves after the background joined", true, true],
+  ["the background, then the client, which leaves", false, true],
+] as const) {
+  test(`a load the background waits for too is not given up for a newcomer: ${order}`, async () => {
+    const hl = client({ rateWeightPerMin: 1_000 });
+    const { flood, outcome, inBackground } = await floodedByA(hl);
+
+    if (!aFirst) inBackground();
+    const shared = call(() => hl.l2Book("SHARED"));
+    if (aFirst) inBackground();
+    await settle();
+    if (aLeaves) shared.abort();
+    const others = crowd(hl);
+    await settle();
+
+    assert.equal(outcome.value, undefined);
+    assert.equal(errorOf(shared), aLeaves ? "cancelled" : undefined);
+    assert.ok(others.every((c) => c.result === undefined), "every other client got a place");
+    assert.ok(flood.some((c) => errorOf(c) === "server_busy"), "taken from the flood's own requests");
+    await pass(15_000);
+    assert.equal(outcome.value, "ok");
+    assert.equal(sent.filter((b) => b.coin === "SHARED").length, 1);
+  });
+}
+
+test("loads shared with the background take none of the clients' places", async () => {
+  const hl = client({ rateWeightPerMin: 1_000 });
+  times(50, (i) => call(() => hl.portfolio(`0x${i}`), { subject: "client-z" })); // the whole budget
+  await settle();
+  times(500, (i) => void runInCall({ lane: "background" }, () => hl.l2Book(`S${i}`)).catch(() => {}));
+  const joined = times(500, (i) => call(() => hl.l2Book(`S${i}`)));
+  await settle();
+
+  const other = call(() => hl.l2Book("OTHER"), { subject: "client-b" });
+  const own = call(() => hl.l2Book("OWN"));
+  await settle();
+
+  assert.equal(other.result, undefined, "waits its turn");
+  assert.equal(own.result, undefined, "a client is not long for what the background asked for");
+  assert.ok(joined.every((c) => c.result === undefined));
+});
+
+const VAULTS = times(50, (i) => `0x${String(i).padStart(40, "0")}`);
+const screen = (hl: HyperliquidClient) => call(() => vaultScreener.run({ vaults: VAULTS }, { hl } as ToolContext));
+const screened = (c: Call) => c.result?.structuredContent?.value?.data.screened;
+
+test("50 vaults are screened again right after the first time", async () => {
+  const hl = client();
+  answer = () => ({ followers: [], portfolio: [] });
+  const first = screen(hl);
+  await settle();
+  const second = screen(hl);
+  await settle();
+
+  assert.deepEqual([screened(first), screened(second)], [50, 50]);
+  assert.equal(countOf("vaultDetails"), 50);
+});
+
+test("50 vaults refused for lack of budget: the retry asks only for those that did not load", async () => {
+  const hl = client();
+  answer = () => ({ followers: [], portfolio: [] });
+  times(55, (i) => call(() => hl.portfolio(`0x${i}`), { subject: "client-b" })); // the whole budget
+  await settle();
+  const refusedCall = screen(hl);
+  await pass(46_000);
+  assert.equal(errorOf(refusedCall), "server_busy");
+  assert.ok(countOf("vaultDetails") < 50);
+
+  await pass(30_000);
+  const retry = screen(hl);
+  await settle();
+
+  assert.equal(screened(retry), 50);
+  assert.equal(countOf("vaultDetails"), 50, "none asked for twice");
+});
+
+test("HIP-3 dexes that hang cost the time of one read, not of one each", async () => {
+  const hl = client();
+  const names = times(10, (i) => `dex${i}`);
+  const serve = (hung: (dex: string) => boolean): Answer => (body, signal) => {
+    if (body.type === "perpDexs") return [null, ...names.map((name) => ({ name }))];
+    if (body.dex && hung(body.dex)) return hang(body, signal);
+    if (body.dex === "dex0") return new Promise((resolve) => setTimeout(() => resolve(rows(body.dex)), 1_000));
+    return rows(body.dex);
+  };
+  const rows = (dex?: string) => [{ universe: [{ name: dex ? `${dex}:GOLD` : "BTC", szDecimals: 3, maxLeverage: 40 }] }, [{ markPx: "1" }]];
+  const run = () => call(() => hip3Analytics.run({ offset: 0, limit: 50 }, { hl } as ToolContext));
+
+  answer = serve(() => true);
+  const none = run();
+  await pass(21_000);
+  assert.equal(errorOf(none), "upstream_unavailable");
+
+  // Rows of equal volume stay in the order of the dexes, which answer out of order.
+  answer = serve((dex) => dex === "dex1" || dex === "dex4");
+  const some = run();
+  await pass(21_000);
+  const { data } = some.result.structuredContent.value;
+  assert.deepEqual(data.dexsFailed, ["dex1", "dex4"]);
+  assert.deepEqual(data.markets.map((m: Body) => m.dex), data.dexsScanned);
+  assert.deepEqual(data.dexsScanned, names.filter((n) => n !== "dex1" && n !== "dex4"));
+});
+
+test("a client that left stops the HIP-3 reads", async () => {
+  const hl = client();
+  answer = (body, signal) =>
+    body.type === "perpDexs" ? [null, { name: "x" }, { name: "y" }] : body.dex ? hang(body, signal) : [{ universe: [] }, []];
+  const run = call(() => hip3Analytics.run({ offset: 0, limit: 50 }, { hl } as ToolContext));
+  await settle();
+  assert.equal(signals.length, 4, "the dex list, the main market and both dexes");
+  run.abort();
+  await settle();
+
+  assert.equal(errorOf(run), "cancelled");
+  assert.ok(signals.slice(2).every((s) => s.aborted));
+  const before = sent.length;
+  await pass(25_000);
+  assert.equal(sent.length, before);
 });
 
 test("a client waits at most 45 s for its turn, the background at most 10 minutes", async () => {

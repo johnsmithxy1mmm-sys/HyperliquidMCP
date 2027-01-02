@@ -146,16 +146,19 @@ export class RateLimiter {
    * Whether the clients' queue has a place for a request of `lanes`. A full one takes it from the newest
    * request of the longest lane, unless that lane is the newcomer's own. A request standing in several
    * lanes counts by the shortest: a client with little waiting must not lose what it shares with a flood.
+   * What the background waits for too stands in the background's places: neither counted nor given up here.
    */
   private makeRoom(lanes: string[]): boolean {
     if (lanes.includes(BACKGROUND_LANE)) return true;
+    const background = new Set(this.lanes.get(BACKGROUND_LANE));
+    const placesOf = (name: string): Waiter[] => (this.lanes.get(name) ?? []).filter((w) => !background.has(w));
     const shortest = new Map<Waiter, number>();
-    for (const [name, waiters] of this.lanes) {
-      if (name === BACKGROUND_LANE) continue;
+    for (const name of this.lanes.keys()) {
+      const waiters = placesOf(name);
       for (const w of waiters) shortest.set(w, Math.min(shortest.get(w) ?? Infinity, waiters.length));
     }
     if (shortest.size < MAX_WAITING) return true;
-    let longest = Math.min(...lanes.map((name) => this.lanes.get(name)?.length ?? 0)) + 1; // with the newcomer in it
+    let longest = Math.min(...lanes.map((name) => placesOf(name).length)) + 1; // with the newcomer in it
     let newest: Waiter | undefined;
     for (const [waiter, length] of shortest) {
       if (length > longest || (newest && length === longest)) {

@@ -6,7 +6,7 @@
  * each caller recovers its concrete type.
  */
 
-import { abortError, BACKGROUND_LANE, cancelled, currentCall, runInCall, type SharedLoad } from "./callContext.js";
+import { abortError, cancelled, currentCall, runInCall, type SharedLoad } from "./callContext.js";
 
 /** A load in progress, shared by everyone who asked for the same key. */
 interface Load {
@@ -59,8 +59,8 @@ export class TtlLruCache {
 
   /**
    * Get-or-compute with per-key single-flight to avoid stampedes. The load runs
-   * in the lane of whoever started it, and of the clients who joined, under its
-   * own signal, which fires only when everyone waiting for it has left.
+   * in the lane of everyone who asked for it, under its own signal,
+   * which fires only when everyone waiting for it has left.
    */
   async getOrLoad<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
     const hit = this.get<T>(key);
@@ -70,8 +70,8 @@ export class TtlLruCache {
     if (signal?.aborted) throw abortError(signal);
     const load = this.pending.get(key) ?? this.startLoad(key, ttlMs, lane, loader);
     load.waiting++;
-    // Clients never wait behind the backlog of whoever asked first; the background may.
-    if (lane !== BACKGROUND_LANE && !load.shared.lanes.has(lane)) {
+    // Nobody waits behind the backlog of whoever asked first, or loses the load with a place taken from them.
+    if (!load.shared.lanes.has(lane)) {
       load.shared.lanes.add(lane);
       load.shared.onJoin?.(lane);
     }
@@ -119,6 +119,8 @@ export const TTL = {
   orderbook: 2_000,
   candles: 15_000,
   metadata: 5 * 60_000,
+  /** Outlives a 45 s wait in the queue and the pause before a retry. */
+  vaultDetails: 5 * 60_000,
   whaleCohort: 60_000,
   account: 5_000,
   accountMode: 60_000,

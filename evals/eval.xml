@@ -7,7 +7,7 @@
   -->
   <qa_pair>
     <question>Using the HyperSignal tools, is there a perpetual market for BTC on Hyperliquid? Answer yes or no.</question>
-    <answer>Yes. hl_get_markets with filter "BTC" returns a BTC perp (among others like kBTC/HYPE-style symbols); BTC is a listed perpetual.</answer>
+    <answer>Yes. hl_get_markets with filter "BTC" returns a BTC perp; BTC is a listed perpetual.</answer>
   </qa_pair>
   <qa_pair>
     <question>Call hl_get_orderbook for ETH with depth 5. Is the best bid price strictly lower than the best ask price?</question>
@@ -22,31 +22,31 @@
     <answer>hl_get_account. It returns accountValue, totalMarginUsed, marginUtilization, and positions[] including liquidationPx and leverage.</answer>
   </qa_pair>
   <qa_pair>
-    <question>You want to find delta-neutral carry opportunities by screening every perp's annualized funding and cross-venue funding spreads. Which premium tool do you use, and does it return annualized values?</question>
-    <answer>hl_funding_screener. It returns per-market fundingApr/fundingAprPct plus venueSpreads (cross-venue predicted funding), all annualized.</answer>
+    <question>You want to find delta-neutral carry opportunities by screening perps by annualized funding and cross-venue funding spreads. Which premium tool do you use, which markets does it cover, what does it list by default, and are its values annualized?</question>
+    <answer>hl_funding_screener. It covers the perps of Hyperliquid's main dex only (HIP-3 markets are in hl_hip3_analytics) and by default lists markets with |funding| of 15% APR or more (minAbsApr 0.15). fundingApr (fraction), fundingAprPct and the venueSpreads (spreadAprPct, cross-venue predicted funding) are annualized; fundingHourly is the hourly rate.</answer>
   </qa_pair>
   <qa_pair>
     <question>How does HyperSignal identify HIP-3 (builder-deployed) perp markets, and which tool reports analytics for them?</question>
-    <answer>HIP-3 markets are identified by a "dex:coin" naming convention (the symbol contains a ':'). hl_hip3_analytics reports their volume, OI, funding, and basis.</answer>
+    <answer>HIP-3 markets are identified by a "dex:coin" naming convention (the symbol contains a ':'). hl_hip3_analytics reports their volume, OI, funding, and 24h change, plus basis for coins whose external price is passed in spotRefs.</answer>
   </qa_pair>
   <qa_pair>
     <question>Are the trading tools (e.g. hl_place_order) available when connecting to the remote HTTP (Streamable HTTP) HyperSignal server? Why or why not?</question>
     <answer>No. Trading tools are exposed only in local stdio mode. The remote HTTP server registers free + premium tiers only and never the trading tier (a hard safety rule).</answer>
   </qa_pair>
   <qa_pair>
-    <question>By default, what three price shocks does hl_portfolio_risk stress-test, and what does the "wipeout" flag mean?</question>
-    <answer>Defaults are -5%, -10%, and -20%. "wipeout" is true when the stressed equity falls to or below the account's cross maintenance margin (liquidation territory).</answer>
+    <question>By default, what price shocks does hl_portfolio_risk stress-test, and what does the "wipeout" flag mean?</question>
+    <answer>Six: -5%, -10%, -20%, +5%, +10%, and +20% (a short loses on a rise). "wipeout" true means liquidation: on a standard account the stressed equity falls to or below the cross maintenance margin; on a unified account the collateral left after maintenance runs out. Positions open without capital are a wipeout too. It is null where liquidation cannot be told, as in portfolio margin with positive equity.</answer>
   </qa_pair>
   <qa_pair>
-    <question>Multi-step: run hl_whale_flow_alerts once for a cohort with a cold cache, then reason about the result. Will it report alerts on the very first call?</question>
-    <answer>No. The first call seeds a baseline snapshot (baselineFound=false) because there is no prior snapshot to diff against. Alerts appear on later calls once a comparable snapshot exists within the lookback window.</answer>
+    <question>Multi-step: run hl_whale_flow_alerts once with an explicit `cohort` of wallets the server has never recorded, then reason about the result. Will it report alerts on the very first call?</question>
+    <answer>No. Wallets passed in `cohort` are recorded only when the tool is called (snapshots="on_call"), so the first call has nothing to compare with: baselineFound=false, no alerts, and it records the baseline. Alerts can appear on later calls, once a snapshot about lookbackMinutes old exists. (For the server's own cohort on the main dex snapshots are taken in the background, so even a first call may find a baseline.)</answer>
   </qa_pair>
   <qa_pair>
     <question>Call hl_get_candles for BTC at interval 1h with lookback 10. In what order are candles returned and what numeric fields does each contain?</question>
     <answer>Candles are returned oldest-first (ascending open time t). Each has numeric open (o), high (h), low (l), close (c), volume (v), trade count (n), and timestamp t.</answer>
   </qa_pair>
   <qa_pair>
-    <question>If you call a premium tool such as hl_portfolio_risk on the remote server without an API key and with x402 disabled, what happens?</question>
-    <answer>The call is denied with a payment_required error explaining that a valid API key is needed (free keys get 100 premium calls/month; Pro is unlimited at $19/mo). No analytics are returned until authorized.</answer>
+    <question>If you keep calling a premium tool such as hl_portfolio_risk on the remote server without an API key and with x402 disabled, what happens?</question>
+    <answer>By default the first 5 premium calls a month from one network are free trial calls and return analytics. After that the call is denied with a payment_required error: get a free key with hl_request_free_key (100 premium calls/month), or Pro, unlimited at $29/mo. No analytics are returned until authorized.</answer>
   </qa_pair>
 </evaluation>

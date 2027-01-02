@@ -44,7 +44,7 @@ that attaches a builder code to orders.
 |---|---|---|
 | `hl_create_alert` | premium | Register a **standing alert** (funding threshold, price move, whale net-flip). The server evaluates it on a schedule — it watches the market for your agent. Up to 20 alerts per key, and 100 different wallet + dex pairs across its whale alerts. |
 | `hl_list_alerts` / `hl_delete_alert` | free for the key's owner | See and remove your alerts. Needs the API key that owns them, does not count as a premium call, and works after a Pro key expires or a free key runs out. |
-| `hl_poll_alerts` | premium | Retrieve fired alert events since your last poll (at-least-once), each with a signed signal payload. |
+| `hl_poll_alerts` | free for the key's owner | Retrieve fired alert events since your last poll (at-least-once with `reliable: true`), each with a signed signal payload. Same access as `hl_list_alerts`. |
 | `hl_signal_track_record` | premium | Transparent, **verifiable performance** of emitted signals: hit-rate and avg/median direction-adjusted forward return per signal type. |
 | `hl_request_free_key` | free | **Self-serve API key** — one call, no signup, grants 100 premium calls/month. Send it as `X-API-Key`. This is the intended first call for any new agent: premium tools point at it by name when they need a key. |
 | `hl_buy_pro` | paid ($29, x402) | **Buy 30 days of Pro** over x402 (USDC on Base): a new key, or the key in `X-API-Key` renewed (a free key is upgraded in place; a key that is not valid is refused before any payment). Remote server only. |
@@ -197,7 +197,7 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
   with the time of the payment. Without an x402 client, open an issue titled "Pro key request" instead
   and say how to reach you; never post a key in an issue.
   When a Pro key runs out it works like no key (free tools, x402 per call) and the error says how to
-  renew; its alerts keep running for now.
+  renew; its alerts keep running for now, and you can still list, read and delete them with that key.
 
 **For operators**
 - **API keys:** provision via `HYPERSIGNAL_PRO_KEYS` / `HYPERSIGNAL_FREE_KEYS` (comma-separated raw
@@ -264,7 +264,7 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
 - JSON-RPC batches (arrays) are refused with HTTP 400: send one message per request.
 
 **Alerts and keys**
-- `hl_list_alerts` and `hl_delete_alert` do not count as premium calls and work with an expired or used-up key.
+- `hl_list_alerts`, `hl_delete_alert` and `hl_poll_alerts` do not count as premium calls and work with an expired or used-up key.
 - `hl_request_free_key` called with your current key in `X-API-Key` moves alerts, events, Telegram and webhook to the new key
   (`carriedOver`). Called without it, they are deleted with the old key; the month's call count stays either way.
 - One IPv6 /48 network gets at most 20 free keys (`free_key_network_limit`). When all 5,000 free keys are taken, keys unused
@@ -307,7 +307,7 @@ src/
   server-stdio.ts  local entrypoint  (free + trading)
   server-http.ts   remote entrypoint (free + premium, stateless JSON)
 apify-actor/  thin pay-per-event wrapper
-evals/        10 read-only, time-stable eval questions
+evals/        11 read-only, time-stable eval questions
 docs/         PHASE0 research report, GTM checklist
 ```
 
