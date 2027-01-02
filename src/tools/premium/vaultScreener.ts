@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { isAddress, num, round, sharpe, sortino, maxDrawdown } from "../../core/format.js";
 import { ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import { rethrowUnlessSource, sourceUnavailable } from "../../hl/upstream.js";
 import { log } from "../../logger.js";
 
 interface PortfolioPeriod {
@@ -68,6 +69,8 @@ export const vaultScreener: ToolDef = {
     const unavailable: string[] = [...invalid];
     const results: Array<Record<string, unknown>> = [];
 
+    const failures: unknown[] = [];
+
     await Promise.all(
       list.map(async (vaultAddress) => {
         try {
@@ -80,11 +83,17 @@ export const vaultScreener: ToolDef = {
           if (Number(metrics.tvlUsd) < minTvl) return;
           results.push({ vaultAddress, ...metrics });
         } catch (err) {
+          rethrowUnlessSource(err);
+          failures.push(err);
           log.warn("vaultDetails failed", { vaultAddress, err: String(err) });
           unavailable.push(vaultAddress);
         }
       }),
     );
+
+    if (failures.length === list.length) {
+      throw sourceUnavailable("Hyperliquid did not return any of these vaults. Check the addresses, or try again in a minute.", failures[0]);
+    }
 
     // Map sort names to the actual metric field names.
     const SORT_FIELD: Record<string, string> = {

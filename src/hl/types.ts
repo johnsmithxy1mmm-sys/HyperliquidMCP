@@ -34,6 +34,12 @@ export interface AssetCtx {
 /** metaAndAssetCtxs returns a tuple [PerpMeta, AssetCtx[]] index-aligned to universe. */
 export type MetaAndAssetCtxs = [PerpMeta, AssetCtx[]];
 
+/** The contexts name their pair in `coin`; they are not in the order of the universe. */
+export type SpotMetaAndAssetCtxs = [
+  { universe: Array<{ name: string; /** [base, quote] token indexes */ tokens: [number, number] }> },
+  Array<{ coin: string; markPx: string }>,
+];
+
 export interface L2Level {
   px: string;
   sz: string;

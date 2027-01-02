@@ -17,7 +17,7 @@ function riskCtx(szi: string): ToolContext {
     withdrawable: "900",
     assetPositions: [{ position: { coin: "BTC", szi, entryPx: "100", positionValue: "500", leverage: { value: 5 } } }],
   };
-  return { hl: { clearinghouseState: async () => state, userFills: async () => [] } } as unknown as ToolContext;
+  return { hl: { userAbstraction: async () => "default", clearinghouseState: async () => state, userFills: async () => [] } } as unknown as ToolContext;
 }
 
 async function stress(szi: string, shocks?: number[]) {

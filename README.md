@@ -22,10 +22,10 @@ that attaches a builder code to orders.
 |---|---|
 | `hl_get_markets` | Perp markets: mark/oracle price, hourly + annualized funding, OI, 24h volume; filter/sort |
 | `hl_get_orderbook` | L2 book (top-N levels), spread, mid |
-| `hl_get_candles` | OHLCV candles by interval/range or lookback |
-| `hl_get_funding_history` | Funding history + avg/cumulative |
-| `hl_get_account` | Positions, equity, margin, liquidation prices for any address |
-| `hl_get_open_orders` | Open resting orders for any address |
+| `hl_get_candles` | OHLCV candles by interval/range or lookback, newest page first; says whether the last candle is still open |
+| `hl_get_funding_history` | Funding history + avg/cumulative over the newest 5,000 hours of the window at most; says when older hours were left out |
+| `hl_get_account` | Positions, equity, margin, liquidation prices for any address, with the real equity of unified and portfolio-margin accounts |
+| `hl_get_open_orders` | Open resting orders for any address; a HIP-3 coin is looked up on its own dex |
 
 ### Premium (the differentiator — metered)
 | Tool | What it returns |
@@ -33,16 +33,17 @@ that attaches a builder code to orders.
 | `hl_whale_positions` | Aggregated cohort positioning by coin: net long/short, wavg entry, what the same wallets bought or sold over 1h/24h, full exits |
 | `hl_whale_flow_alerts` | Recent large cohort trades above a USD threshold (position size changes; a price move alone is not a flow) |
 | `hl_liquidation_map` | Liquidation clusters (notional-at-risk by distance from mark), nearest cascades, and which wallets it is built on |
-| `hl_funding_screener` | Every perp screened by annualized funding + cross-venue spreads |
+| `hl_funding_screener` | Main-dex perps (no HIP-3) screened by annualized funding, 15% APR and up by default, + cross-venue spreads of live coins |
 | `hl_hip3_analytics` | HIP-3 (builder-deployed / RWA / equity) perp metrics + external basis |
-| `hl_portfolio_risk` | Liquidation distance, effective leverage, concentration, stress scenarios both ways (±5/±10/±20% by default, or your own shifts) with the worst one named (for a short, a rise), PnL Sharpe |
+| `hl_portfolio_risk` | Liquidation distance, effective leverage, concentration, stress scenarios both ways (±5/±10/±20% by default, or your own shifts) with the worst one named (for a short, a rise), PnL Sharpe by order. Counts the spot collateral of unified and portfolio-margin accounts |
 | `hl_vault_screener` | Vaults by APR, max drawdown, Sharpe/Sortino, age, TVL (the vault's whole equity), leader share |
 | `hl_trader_report` | Wallet breakdown: winrate and avg R by order, PnL curve, scalp/swing style, top coins. Reads the latest 2,000 fills; `fullHistory: true` walks all that Hyperliquid serves (about 10,000 or more) |
 
 ### Agent-native (v0.3) — the differentiators
 | Tool | Tier | What it does |
 |---|---|---|
-| `hl_create_alert` / `hl_list_alerts` / `hl_delete_alert` | premium | Register/manage **standing alerts** (funding threshold, price move, whale net-flip). The server evaluates them on a schedule — it watches the market for your agent. |
+| `hl_create_alert` | premium | Register a **standing alert** (funding threshold, price move, whale net-flip). The server evaluates it on a schedule — it watches the market for your agent. Up to 20 alerts per key, and 100 different wallet + dex pairs across its whale alerts. |
+| `hl_list_alerts` / `hl_delete_alert` | free for the key's owner | See and remove your alerts. Needs the API key that owns them, does not count as a premium call, and works after a Pro key expires or a free key runs out. |
 | `hl_poll_alerts` | premium | Retrieve fired alert events since your last poll (at-least-once), each with a signed signal payload. |
 | `hl_signal_track_record` | premium | Transparent, **verifiable performance** of emitted signals: hit-rate and avg/median direction-adjusted forward return per signal type. |
 | `hl_request_free_key` | free | **Self-serve API key** — one call, no signup, grants 100 premium calls/month. Send it as `X-API-Key`. This is the intended first call for any new agent: premium tools point at it by name when they need a key. |
@@ -52,7 +53,7 @@ that attaches a builder code to orders.
 | `hl_smart_money_score` | premium | Rank a cohort by a **smart-money screening score** (risk-adjusted perf + winrate + reward/risk + size + activity) with behavioral **labels** (whale, sharp, scalper, market_maker_like, high_conviction, …). The server's own whales are profiled daily in the background (each row carries the profile's age); up to 8 other wallets are analyzed per call and the answer says how many were left out. `periodStart` in each row says since when its trades are counted. A descriptive screener over past results — see `hl_score_calibration` before treating it as a forecast. |
 | `hl_score_calibration` | free | **Out-of-sample evidence** for the smart-money score: Spearman rank correlation between score and the return each wallet went on to earn over the next 30 days (perp PnL, realized and unrealized, over account value when sampled), p-value, and mean forward return per score quartile. Free on purpose — a claim about predictive power should be checkable before you pay for it. The server scores its own cohort daily, so this fills in whether or not anyone is calling the paid tool. Observations start with v1.17.0, which changed how trades and outcomes are measured. |
 | `hl_coordination_scan` | premium | Find wallets holding near-identical exposure (cosine similarity) — likely the **same entity / copy-bot / coordinated group**; returns clusters + strongest pairs. |
-| `hl_polymarket_divergence` | premium | Compare **Polymarket** price-threshold odds against the probability implied by Hyperliquid price + realized vol — a cross-market mispricing edge no other MCP offers. Also audits the market's own price ladder for **logically impossible orderings** (a further threshold priced above a nearer one), collapses duplicate contract listings, reports each estimate's **volatility-sensitivity range**, and flags extreme tails where a diffusion model is blind to jump risk. |
+| `hl_polymarket_divergence` | premium | Compare **Polymarket** price-threshold odds against the probability implied by Hyperliquid price + realized vol (and funding as drift, if asked) across the 1,500 most traded markets — a cross-market mispricing edge no other MCP offers. Also audits the market's own price ladder for **logically impossible orderings** (a further threshold priced above a nearer one), collapses duplicate contract listings, reports each estimate's **volatility-sensitivity range**, and flags extreme tails where a diffusion model is blind to jump risk. |
 
 Every emitted signal is **cryptographically signed** and scored against forward price — a track record that can't be cherry-picked. Persistence (alerts, positioning snapshots, signals) is SQLite-backed and survives restarts.
 
@@ -229,6 +230,53 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
   runs. Without a facilitator it fails closed (never fabricates a payment).
 - **Apify:** `apify-actor/` re-exports the best-selling premium tools as a pay-per-event Actor.
   It is private for now.
+
+---
+
+## What changed in 1.18.0
+
+**Numbers that were wrong**
+- `hl_get_account` and `hl_portfolio_risk` read the account mode. On a unified account equity is the spot balance of the
+  dex's collateral token, in portfolio margin the collateral tokens less debt; before, both showed the perp balance only.
+  New fields: `accountMode` (`standard`, `unified`, `portfolio_margin`), `availableAfterMaintenance`, `portfolioMarginRatio`,
+  `otherDexMarginReserved`. If the mode or the spot balance cannot be read, the call is an error.
+- These can now be `null`: `withdrawable` in portfolio margin; `marginUtilization`, `effectiveLeverage` and `equityChangePct`
+  when positions are open without capital; `newEquityUsd`, `equityChangePct` and `wipeout` in portfolio margin, where a price
+  move also changes the collateral. A scenario that takes the whole margin of an isolated position has `isolatedPositionsLost`.
+- `realizedPnlSharpe` counts orders, not fills, like `hl_trader_report`.
+- `hl_get_candles` starts with the newest candles: without `offset` you get the last `limit` of them, oldest first within the
+  page, and `nextOffset` leads into the past. New fields: `lastCandleClosed`, and `endTime` to pass back while paging. A bad
+  window, or one of more than 5,000 candles, is refused with `invalid_range`.
+- `hl_get_funding_history` returns the newest 5,000 hours of a longer window instead of the oldest, with `truncated`,
+  `windowStart` and `windowEnd`. For an empty window the averages are `null`.
+- `hl_get_open_orders` finds the orders of `xyz:TSLA` without `dex`; a `dex` that contradicts the coin is a `dex_mismatch` error.
+- `hl_polymarket_divergence` reads up to 1,500 markets instead of 100, uses drift in "touch" probabilities
+  (`useFundingDrift` changes them too), and no longer takes teams, people or fund flows for coin prices.
+- `hl_funding_screener` covers the main dex, as its description now says, lists 15% APR and up by default (was 5%), and
+  leaves delisted coins out of the spreads.
+
+**Errors instead of empty answers**
+- When Polymarket, the HIP-3 dexes, predicted funding or every vault asked about does not answer, the tool returns
+  `upstream_unavailable` and the call is not counted. If only a part is missing, the answer says which.
+- Cohort tools report wallets that did not load in `walletsFailed`; if none loaded, the call is an error and is not counted.
+- `server_busy` with `retryAfterSeconds`: too many requests are waiting for Hyperliquid, yours or everybody's. Not counted;
+  retry after that time.
+- JSON-RPC batches (arrays) are refused with HTTP 400: send one message per request.
+
+**Alerts and keys**
+- `hl_list_alerts` and `hl_delete_alert` do not count as premium calls and work with an expired or used-up key.
+- `hl_request_free_key` called with your current key in `X-API-Key` moves alerts, events, Telegram and webhook to the new key
+  (`carriedOver`). Called without it, they are deleted with the old key; the month's call count stays either way.
+- One IPv6 /48 network gets at most 20 free keys (`free_key_network_limit`). When all 5,000 free keys are taken, keys unused
+  since before last month, with no Telegram or webhook, are released.
+- `hl_create_alert` refuses a delisted coin (`market_delisted`), a `movePct` above 1, and more than 100 wallet + dex pairs
+  per key (`too_many_wallets`). An alert on a move that reverses sign fires again.
+
+**For operators**
+- Settings are read strictly: an unknown `HL_NETWORK` or a number like `$500`, `1,000` or `10k` stops the start, and one message
+  lists every bad variable. An empty value still means the default; an empty `HYPERSIGNAL_DB_PATH` no longer opens a
+  temporary database.
+- At start, alerts of keys that no longer exist are switched off, not deleted.
 
 ---
 

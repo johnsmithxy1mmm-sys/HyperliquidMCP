@@ -4,9 +4,13 @@ import type { HyperliquidClient } from "../../core/hlClient.js";
 import { getMarketRows } from "../../hl/markets.js";
 import { round, paginate } from "../../core/format.js";
 import { ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import { sourceUnavailable } from "../../hl/upstream.js";
+
+/** Above the base rate Hyperliquid funding rests at, about 10.95% a year: below it nearly every market matches. */
+const DEFAULT_MIN_ABS_APR = 0.15;
 
 /**
- * Screens all perp markets by annualized funding. Surfaces the biggest
+ * Screens the main dex's perp markets by annualized funding. Surfaces the biggest
  * absolute funding (carry candidates) and, when available, cross-venue
  * predicted-funding spreads for delta-neutral / basis strategies.
  */
@@ -15,15 +19,15 @@ export const fundingScreener: ToolDef = {
   tier: "premium",
   title: "Funding rate screener",
   description:
-    "Screen every Hyperliquid perp by annualized funding: top markets by absolute funding (carry candidates), " +
-    "sign (longs-pay vs shorts-pay), and — when predictedFundings is available — cross-venue funding spreads for " +
-    "delta-neutral strategies. Filter by min |APR| and OI/volume. " +
+    "Screen the perps of Hyperliquid's main dex by annualized funding (HIP-3 markets are not included: see hl_hip3_analytics): top markets by absolute funding (carry candidates), " +
+    "sign (longs-pay vs shorts-pay), and cross-venue predicted funding spreads for " +
+    "delta-neutral strategies. By default only markets at 15% APR or more are listed: funding rests at about 10.95%. Filter by min |APR| and OI. " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
-    minAbsApr: z.number().min(0).default(0.05).describe("Minimum |annualized funding| as a fraction (0.05 = 5% APR)."),
+    minAbsApr: z.number().min(0).default(DEFAULT_MIN_ABS_APR).describe("Minimum |annualized funding| as a fraction (0.15 = 15% APR)."),
     minOpenInterestUsd: z.number().min(0).default(0).describe("Filter out thin markets below this OI (USD)."),
     side: z.enum(["all", "longs_pay", "shorts_pay"]).default("all"),
-    includeVenueSpreads: z.boolean().default(true).describe("Include cross-venue predicted funding spreads if available."),
+    includeVenueSpreads: z.boolean().default(true).describe("Include cross-venue predicted funding spreads; without them the call does not depend on that source."),
     offset: z.number().int().min(0).default(0),
     limit: z.number().int().min(1).max(200).default(30),
   },
@@ -37,14 +41,13 @@ export const fundingScreener: ToolDef = {
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   run: async (args, ctx) => {
-    const minAbsApr = (args.minAbsApr as number) ?? 0.05;
+    const minAbsApr = (args.minAbsApr as number) ?? DEFAULT_MIN_ABS_APR;
     const minOi = (args.minOpenInterestUsd as number) ?? 0;
     const side = (args.side as "all" | "longs_pay" | "shorts_pay") ?? "all";
     const includeVenueSpreads = args.includeVenueSpreads !== false;
 
-    const rows = await getMarketRows(ctx.hl);
+    const rows = (await getMarketRows(ctx.hl)).filter((r) => !r.isDelisted);
     let matched = rows
-      .filter((r) => !r.isDelisted)
       .filter((r) => Math.abs(r.fundingApr) >= minAbsApr)
       .filter((r) => r.openInterest * r.markPx >= minOi)
       .filter((r) => {
@@ -67,7 +70,7 @@ export const fundingScreener: ToolDef = {
 
     let venueSpreads: Array<Record<string, unknown>> = [];
     if (includeVenueSpreads) {
-      venueSpreads = await computeVenueSpreads(ctx.hl);
+      venueSpreads = await computeVenueSpreads(ctx.hl, new Set(rows.map((r) => r.coin)));
     }
 
     const top = page.items[0];
@@ -87,11 +90,13 @@ export const fundingScreener: ToolDef = {
   },
 };
 
-async function computeVenueSpreads(hl: HyperliquidClient): Promise<Array<Record<string, unknown>>> {
+/** Spreads of `live` coins only: the source also lists delisted ones, whose stale rates topped the list. */
+async function computeVenueSpreads(hl: HyperliquidClient, live: Set<string>): Promise<Array<Record<string, unknown>>> {
   try {
     const pf = await hl.predictedFundings();
     const out: Array<Record<string, unknown>> = [];
     for (const [coin, venues] of pf) {
+      if (!live.has(coin)) continue;
       const rates = venues
         .map(([venue, data]) => {
           if (!data) return null;
@@ -119,7 +124,10 @@ async function computeVenueSpreads(hl: HyperliquidClient): Promise<Array<Record<
     }
     out.sort((a, b) => Math.abs(Number(b.spreadAprPct)) - Math.abs(Number(a.spreadAprPct)));
     return out.slice(0, 20);
-  } catch {
-    return [];
+  } catch (err) {
+    throw sourceUnavailable(
+      "Hyperliquid did not return predicted funding, so cross-venue spreads are missing. Try again, or pass includeVenueSpreads: false.",
+      err,
+    );
   }
 }

@@ -16,6 +16,7 @@ import type {
   FundingHistoryEntry,
   ClearinghouseState,
   SpotClearinghouseState,
+  SpotMetaAndAssetCtxs,
   OpenOrder,
   UserFill,
   Portfolio,
@@ -46,7 +47,11 @@ interface Surcharge {
 /** Hyperliquid promises only a user's 10,000 most recent fills, however they are paged; it may serve more. */
 export const MAX_AVAILABLE_FILLS = 10_000;
 const TIME_RANGE_PAGE_LIMIT = 500;
-const FUNDING_MAX_PAGES = 10;
+/** Hours of funding one call returns: the newest ones when the window holds more. */
+export const MAX_FUNDING_HOURS = 5_000;
+/** One more than MAX_FUNDING_HOURS need, to see that nothing follows a full last page. */
+const FUNDING_MAX_PAGES = MAX_FUNDING_HOURS / TIME_RANGE_PAGE_LIMIT + 1;
+const HOUR_MS = 3_600_000;
 export const FILLS_PAGE_LIMIT = 2000;
 const FILLS_SURCHARGE: Surcharge = { itemsPerWeight: ITEMS_PER_WEIGHT, maxItems: FILLS_PAGE_LIMIT };
 /**
@@ -54,6 +59,12 @@ const FILLS_SURCHARGE: Surcharge = { itemsPerWeight: ITEMS_PER_WEIGHT, maxItems:
  * One more than 10,000 / 2,000 pages need: pages overlap by at least one fill.
  */
 const FILLS_MAX_PAGES = 11;
+
+/** Oldest first; `truncated` when the window holds older hours than these. */
+export interface FundingHistory {
+  entries: FundingHistoryEntry[];
+  truncated: boolean;
+}
 
 export class HyperliquidClient {
   private readonly cache = new TtlLruCache();
@@ -98,9 +109,9 @@ export class HyperliquidClient {
     return this.cache.getOrLoad("meta", TTL.metadata, () => this.info<PerpMeta>({ type: "meta" }));
   }
 
-  spotMetaAndAssetCtxs(): Promise<unknown> {
+  spotMetaAndAssetCtxs(): Promise<SpotMetaAndAssetCtxs> {
     return this.cache.getOrLoad("spotMetaAndAssetCtxs", TTL.markets, () =>
-      this.info<unknown>({ type: "spotMetaAndAssetCtxs" }),
+      this.info<SpotMetaAndAssetCtxs>({ type: "spotMetaAndAssetCtxs" }),
     );
   }
 
@@ -114,6 +125,15 @@ export class HyperliquidClient {
     return this.cache.getOrLoad(`metaAndAssetCtxs:${dex}`, TTL.markets, () =>
       this.info<MetaAndAssetCtxs>({ type: "metaAndAssetCtxs", dex }),
     );
+  }
+
+  /** Spot token index of the collateral of the main dex, or of one builder dex (0 = USDC). */
+  collateralToken(dex?: string): Promise<number> {
+    return this.cache.getOrLoad(`collateral:${dex ?? ""}`, TTL.metadata, async () => {
+      // Not through metaAndAssetCtxs(): a load inside a load would queue only in the lane of whoever came first.
+      const [meta] = await this.info<MetaAndAssetCtxs>({ type: "metaAndAssetCtxs", ...(dex ? { dex } : {}) });
+      return meta.collateralToken ?? 0;
+    });
   }
 
   predictedFundings(): Promise<PredictedFundings> {
@@ -140,34 +160,53 @@ export class HyperliquidClient {
     );
   }
 
-  fundingHistory(coin: string, startTime: number, endTime?: number): Promise<FundingHistoryEntry[]> {
+  fundingHistory(coin: string, startTime: number, endTime?: number): Promise<FundingHistory> {
     const key = `funding:${coin}:${startTime}:${endTime ?? "now"}`;
     return this.cache.getOrLoad(key, TTL.candles, () => this.fetchAllFunding(coin, startTime, endTime));
   }
 
   /**
-   * Time-range info responses hold at most 500 entries (Hyperliquid docs), so a
-   * window over ~21 days of hourly funding was silently cut. Page forward from
-   * the last returned time, bounded like fills.
+   * The newest MAX_FUNDING_HOURS of the window. The endpoint serves the oldest
+   * 500 entries after a time, so the first page tells whether older hours exist
+   * and the walk then starts where the newest ones begin.
    */
-  private async fetchAllFunding(coin: string, startTime: number, endTime?: number): Promise<FundingHistoryEntry[]> {
+  private async fetchAllFunding(coin: string, startTime: number, endTime?: number): Promise<FundingHistory> {
+    const first = await this.fundingPage(coin, startTime, endTime);
+    if (first.length < TIME_RANGE_PAGE_LIMIT) return { entries: first, truncated: false };
+
+    const firstEnd = lastTime(first);
+    const span = MAX_FUNDING_HOURS * HOUR_MS;
+    // More than one step back only for a coin that stopped trading long before the window ends.
+    for (let from = (endTime ?? Date.now()) - span; from > firstEnd; from -= span) {
+      const newest = await this.walkFunding(coin, from, endTime);
+      if (newest.length > 0) return { entries: newest.slice(-MAX_FUNDING_HOURS), truncated: true };
+    }
+    const all = [...first, ...(await this.walkFunding(coin, firstEnd + 1, endTime))];
+    return { entries: all.slice(-MAX_FUNDING_HOURS), truncated: all.length > MAX_FUNDING_HOURS };
+  }
+
+  private async walkFunding(coin: string, startTime: number, endTime?: number): Promise<FundingHistoryEntry[]> {
     const all: FundingHistoryEntry[] = [];
     let cursor = startTime;
     for (let page = 0; page < FUNDING_MAX_PAGES; page++) {
-      const body: Record<string, unknown> = { type: "fundingHistory", coin, startTime: cursor };
-      if (endTime !== undefined) body.endTime = endTime;
-      const batch = await this.info<FundingHistoryEntry[]>(body, WEIGHT_INFO, {
-        itemsPerWeight: ITEMS_PER_WEIGHT,
-        maxItems: TIME_RANGE_PAGE_LIMIT,
-      });
-      if (!Array.isArray(batch) || batch.length === 0) break;
+      const batch = await this.fundingPage(coin, cursor, endTime);
       all.push(...batch);
       if (batch.length < TIME_RANGE_PAGE_LIMIT) break;
-      const lastTime = batch.reduce((m, e) => Math.max(m, Number(e.time) || 0), 0);
-      if (lastTime < cursor) break;
-      cursor = lastTime + 1;
+      const last = lastTime(batch);
+      if (last < cursor) break;
+      cursor = last + 1;
     }
     return all;
+  }
+
+  private async fundingPage(coin: string, startTime: number, endTime?: number): Promise<FundingHistoryEntry[]> {
+    const body: Record<string, unknown> = { type: "fundingHistory", coin, startTime };
+    if (endTime !== undefined) body.endTime = endTime;
+    const batch = await this.info<FundingHistoryEntry[]>(body, WEIGHT_INFO, {
+      itemsPerWeight: ITEMS_PER_WEIGHT,
+      maxItems: TIME_RANGE_PAGE_LIMIT,
+    });
+    return Array.isArray(batch) ? batch : [];
   }
 
   // ---- Account state ---------------------------------------------------------
@@ -255,4 +294,8 @@ export class HyperliquidClient {
   rawInfo<T>(body: Record<string, unknown>, weight = WEIGHT_INFO): Promise<T> {
     return this.info<T>(body, weight);
   }
+}
+
+function lastTime(entries: FundingHistoryEntry[]): number {
+  return entries.reduce((m, e) => Math.max(m, Number(e.time) || 0), 0);
 }

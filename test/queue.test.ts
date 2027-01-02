@@ -125,6 +125,20 @@ for (const [who, start] of [
   });
 }
 
+test("a collateral token already queued at the end of another client's backlog does not hold up an account", async () => {
+  const hl = client();
+  answer = market;
+  times(105, (i) => call(() => hl.portfolio(`0x${i}`)));
+  call(() => hl.collateralToken());
+  await settle();
+
+  const token = call(() => hl.collateralToken(), { subject: "client-b" });
+  await pass(10_000);
+
+  assert.equal(token.result?.structuredContent.value, 0);
+  assert.equal(countOf("metaAndAssetCtxs"), 1, "loaded once for both");
+});
+
 test("answers heavier than their question do not put the budget in debt for everybody", async () => {
   const hl = client();
   answer = (b) => (b.type === "userFills" ? times(2_000, (i) => ({ tid: i })) : {});
