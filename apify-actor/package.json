@@ -10,6 +10,6 @@
     "start": "node main.js"
   },
   "dependencies": {
-    "apify": "^3.2.6"
+    "apify": "^3.3.0"
   }
 }

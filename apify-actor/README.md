@@ -3,7 +3,9 @@
 Thin **pay-per-event** proxy to a deployed HyperSignal MCP server. It forwards a
 tool call to your server (with a server-side PRO key) and charges one
 `premium-call` event per successful result. The analytics run on your server —
-this Actor is just the Apify storefront/billing adapter.
+this Actor is just the Apify storefront/billing adapter. Under pay-per-event, if
+the event is not charged (charge limit reached or charging failed), the result is
+withheld and the run fails.
 
 ## Setup (once)
 
