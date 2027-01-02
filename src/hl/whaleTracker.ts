@@ -5,12 +5,13 @@
  * Peak over a day rather than the current size, so a whale that has just closed
  * everything stays in the cohort long enough for its exit to show.
  *
- * The rate limiter is one FIFO shared with paid calls, so wallets are read in
+ * The Hyperliquid budget is shared with paid calls, so wallets are read in
  * small chunks with pauses. Never throws: a missed pass is a gap, not an outage.
  */
 import type { ToolContext } from "../tools/registry.js";
 import { log } from "../logger.js";
-import { cohortStrategy, envNum, OPEN_POSITIONS, snapshotPeriodMin } from "./cohortRefresh.js";
+import { envNum } from "../core/env.js";
+import { cohortStrategy, OPEN_POSITIONS, snapshotPeriodMin } from "./cohortRefresh.js";
 import { positionsOf } from "./whaleChange.js";
 import { fetchCohortAccounts, trackedWallets } from "./whales.js";
 
@@ -101,7 +102,7 @@ export class WhaleTracker {
     const ranked = [...this.ctx.store.walletPositions.peakGross(pool, now - PEAK_WINDOW_MS)]
       .filter(([, peak]) => peak > 0)
       .sort((a, b) => b[1] - a[1])
-      .slice(0, Math.floor(envNum("HL_COHORT_SIZE", 60)))
+      .slice(0, Math.floor(envNum("HL_COHORT_SIZE")))
       // Equity and PnL are leaderboard figures; this ranking uses neither.
       .map(([address, peak]) => ({ address, accountValue: 0, pnl: 0, rankBy: peak }));
     if (ranked.length === 0) return;

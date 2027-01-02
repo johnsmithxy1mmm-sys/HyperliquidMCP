@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { resolveCohort } from "../../hl/cohort.js";
-import { fetchCohortAccounts, cohortSizeFor, ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import { loadCohortAccounts, missingWalletsNote, cohortSizeFor, ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
 import { resolveDexArg } from "../../hl/account.js";
 import { analyzeCohort } from "../../smartmoney/analyze.js";
 import { scoreTrader } from "../../smartmoney/score.js";
@@ -43,6 +43,7 @@ export const smartMoneyScore: ToolDef = {
     walletsRequested: z.number(),
     analyzed: z.number(),
     notAnalyzed: z.number(),
+    walletsFailed: z.number(),
     ranked: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
     calibration: z.record(z.string(), z.any()),
@@ -57,12 +58,15 @@ export const smartMoneyScore: ToolDef = {
     const stored = cohort.addresses.flatMap((a) => ctx.store.scores.getProfile(a, lookbackDays, now - MAX_PROFILE_AGE_MS) ?? []);
     const known = new Set(stored.map((s) => s.profile.address));
     const missing = cohort.addresses.filter((a) => !known.has(a));
-    const live = await analyzeCohort(ctx, missing.slice(0, MAX_LIVE_PROFILES), lookbackDays);
+    const load = await analyzeCohort(ctx, missing.slice(0, MAX_LIVE_PROFILES), lookbackDays);
+    const live = load.loaded;
+    if (stored.length === 0 && live.length === 0 && load.failed > 0) throw load.cause;
     // Kept for the next call, which then gets to the wallets this one left out.
     // A caller's own wallets are not: the table would grow with every caller.
     if (cohort.source !== "arg") for (const p of live) ctx.store.scores.saveProfile(p, lookbackDays, now);
     const profiles = [...stored, ...live.map((profile) => ({ profile, at: now }))];
     const notAnalyzed = cohort.addresses.length - profiles.length;
+    const notTried = missing.length - load.requested;
 
     const ranked = profiles
       .map(({ profile: p, at }) => {
@@ -97,7 +101,8 @@ export const smartMoneyScore: ToolDef = {
     return {
       summary:
         `Screened ${profiles.length}/${cohort.addresses.length} wallets (source=${cohort.source}).` +
-        (notAnalyzed > 0 ? ` ${notAnalyzed} not analyzed: at most ${MAX_LIVE_PROFILES} per call are loaded live.` : "") +
+        (notTried > 0 ? ` ${notTried} not analyzed: at most ${MAX_LIVE_PROFILES} per call are loaded live.` : "") +
+        missingWalletsNote(load) +
         (top ? ` Top: ${top.address.slice(0, 10)}… score ${top.score} [${top.labels.join(",")}].` : "") +
         ` Score validation: ${calibration.verdict} (${counts.resolved} resolved of ${counts.total} observations).`,
       data: {
@@ -106,6 +111,7 @@ export const smartMoneyScore: ToolDef = {
         walletsRequested: cohort.addresses.length,
         analyzed: profiles.length,
         notAnalyzed,
+        walletsFailed: load.failed,
         ranked: page.items,
         nextOffset: page.nextOffset,
         calibration: {
@@ -147,6 +153,7 @@ export const coordinationScan: ToolDef = {
   outputSchema: {
     source: z.string(),
     walletsQueried: z.number(),
+    walletsFailed: z.number(),
     walletsCompared: z.number(),
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
@@ -160,7 +167,8 @@ export const coordinationScan: ToolDef = {
     const size = cohortSizeFor(dex, (args.topN as number) ?? 80);
     const threshold = (args.threshold as number) ?? 0.9;
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, size.topN);
-    const accounts = await fetchCohortAccounts(ctx, cohort.addresses, dex);
+    const load = await loadCohortAccounts(ctx, cohort.addresses, dex);
+    const accounts = load.loaded;
 
     const wallets: WalletVector[] = accounts
       .map(({ address, account }) => {
@@ -180,10 +188,12 @@ export const coordinationScan: ToolDef = {
     return {
       summary:
         `${clusters.length} coordinated cluster(s) among ${compared} wallets holding ${MIN_COINS_FOR_SIMILARITY}+ coins ` +
-        `(≥${round(threshold * 100, 0)}% similarity); ${pairs.length} linked pair(s).`,
+        `(≥${round(threshold * 100, 0)}% similarity); ${pairs.length} linked pair(s).` +
+        missingWalletsNote(load),
       data: {
         source: cohort.source,
         walletsQueried: accounts.length,
+        walletsFailed: load.failed,
         walletsCompared: compared,
         dex: dex ?? "main",
         walletsCappedTo: size.cappedTo,

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { resolveCohort } from "../../hl/cohort.js";
 import {
-  fetchCohortAccounts, aggregateByCoin, blank, changesSince, cohortSizeFor, noHistoryNote, recordOnCall, snapshotSource,
+  loadCohortAccounts, missingWalletsNote, aggregateByCoin, blank, changesSince, cohortSizeFor, noHistoryNote, recordOnCall, snapshotSource,
   ANALYTICS_DISCLAIMER,
 } from "../../hl/whales.js";
 import { resolveDexArg } from "../../hl/account.js";
@@ -31,6 +31,7 @@ export const whalePositions: ToolDef = {
   outputSchema: {
     source: z.string(),
     walletsQueried: z.number(),
+    walletsFailed: z.number(),
     walletsRequested: z.number(),
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
@@ -50,7 +51,8 @@ export const whalePositions: ToolDef = {
     const dex = await resolveDexArg(ctx.hl, coinArg ? dexOf(coinArg) : args.dex);
     const size = cohortSizeFor(dex, (args.topN as number) ?? 50);
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, size.topN);
-    const accounts = await fetchCohortAccounts(ctx, cohort.addresses, dex);
+    const load = await loadCohortAccounts(ctx, cohort.addresses, dex);
+    const accounts = load.loaded;
     const agg = aggregateByCoin(accounts);
     const now = Date.now();
     const change1h = changesSince(ctx, accounts, dex, now, 3_600_000, 1_800_000);
@@ -79,7 +81,7 @@ export const whalePositions: ToolDef = {
 
     const changeNote =
       change1h.walletsCompared === 0 || change24h.walletsCompared === 0
-        ? noHistoryNote(snapshots, accounts.length)
+        ? noHistoryNote(snapshots)
         : enriched.some((c) => c.change1hUsd === null || c.change24hUsd === null)
           ? "A null change: no wallet holding that coin has a snapshot that old yet."
           : null;
@@ -90,10 +92,12 @@ export const whalePositions: ToolDef = {
         `Whale cohort (${accounts.length}/${cohort.addresses.length} wallets, source=${cohort.source}) — ` +
         (lead
           ? `${lead.coin} net ${lead.netBias} $${Math.abs(lead.netNtlUsd)} across ${lead.wallets} wallets.`
-          : "no open cohort positions."),
+          : "no open cohort positions.") +
+        missingWalletsNote(load),
       data: {
         source: cohort.source,
         walletsQueried: accounts.length,
+        walletsFailed: load.failed,
         walletsRequested: cohort.addresses.length,
         dex: dex ?? "main",
         walletsCappedTo: size.cappedTo,

@@ -192,7 +192,7 @@ test("no client IP means no trial, and an IP is kept only as a hash of its /64",
   assert.ok(ids.length > 0 && ids.every((id) => /^trial:[0-9a-f]{64}$/.test(id)));
 });
 
-test("HL_TRIAL_CALLS sets the allowance, 0 switches it off, nonsense keeps the default", async () => {
+test("HL_TRIAL_CALLS sets the allowance, 0 switches it off, nonsense stops the start", async () => {
   const before = process.env.HL_TRIAL_CALLS;
   const served = async (value: string, clientIp: string) => {
     process.env.HL_TRIAL_CALLS = value;
@@ -201,7 +201,9 @@ test("HL_TRIAL_CALLS sets the allowance, 0 switches it off, nonsense keeps the d
   try {
     assert.equal(await served("2", "203.0.113.20"), 2);
     assert.equal(await served("0", "203.0.113.21"), 0);
-    assert.equal(await served("many", "203.0.113.22"), 5);
+    for (const nonsense of ["many", "-1", "2.5"]) {
+      await assert.rejects(served(nonsense, "203.0.113.22"), /HL_TRIAL_CALLS/);
+    }
     assert.equal(await served("", "203.0.113.23"), 5);
   } finally {
     if (before === undefined) delete process.env.HL_TRIAL_CALLS;

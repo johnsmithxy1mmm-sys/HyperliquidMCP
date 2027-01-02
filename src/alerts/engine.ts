@@ -16,6 +16,7 @@ import { resolveCohort } from "../hl/cohort.js";
 import { latestPnl, pnlOverWindow } from "../smartmoney/calibration.js";
 import { evaluateAlert, type EvalInputs } from "./evaluate.js";
 import type { ToolContext } from "../tools/registry.js";
+import { envNum } from "../core/env.js";
 import { shortHash } from "../core/format.js";
 import { log } from "../logger.js";
 import { HOUSE_SUBJECT } from "./house.js";
@@ -49,12 +50,8 @@ export class AlertEngine {
     private readonly notify?: (subject: string, message: string, payload: Record<string, unknown>) => void,
   ) {}
 
-  start(intervalMs = Number(process.env.ALERT_INTERVAL_SEC ?? 60) * 1000): void {
+  start(period = envNum("ALERT_INTERVAL_SEC") * 1000): void {
     if (this.timer) return;
-    // NaN-safe: a malformed ALERT_INTERVAL_SEC must not become setInterval(NaN)
-    // (which fires continuously — a busy loop).
-    const safe = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 60_000;
-    const period = Math.max(15_000, safe);
     this.timer = setInterval(() => void this.tick(), period);
     this.timer.unref?.();
     log.info("alert engine started", { periodMs: period });

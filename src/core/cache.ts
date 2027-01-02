@@ -6,6 +6,16 @@
  * each caller recovers its concrete type.
  */
 
+import { abortError, BACKGROUND_LANE, cancelled, currentCall, runInCall, type SharedLoad } from "./callContext.js";
+
+/** A load in progress, shared by everyone who asked for the same key. */
+interface Load {
+  promise: Promise<unknown>;
+  waiting: number;
+  controller: AbortController;
+  shared: SharedLoad;
+}
+
 interface Entry {
   value: unknown;
   expiresAt: number;
@@ -14,7 +24,7 @@ interface Entry {
 export class TtlLruCache {
   private readonly max: number;
   private readonly store = new Map<string, Entry>();
-  private readonly pending = new Map<string, Promise<unknown>>();
+  private readonly pending = new Map<string, Load>();
 
   constructor(maxEntries = 500) {
     this.max = Math.max(1, maxEntries);
@@ -47,25 +57,54 @@ export class TtlLruCache {
     }
   }
 
-  /** Get-or-compute with per-key single-flight to avoid stampedes. */
+  /**
+   * Get-or-compute with per-key single-flight to avoid stampedes. The load runs
+   * in the lane of whoever started it, and of the clients who joined, under its
+   * own signal, which fires only when everyone waiting for it has left.
+   */
   async getOrLoad<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
     const hit = this.get<T>(key);
     if (hit !== undefined) return hit;
 
-    const inflight = this.pending.get(key);
-    if (inflight) return inflight as Promise<T>;
+    const { lane, signal } = currentCall();
+    if (signal?.aborted) throw abortError(signal);
+    const load = this.pending.get(key) ?? this.startLoad(key, ttlMs, lane, loader);
+    load.waiting++;
+    // Clients never wait behind the backlog of whoever asked first; the background may.
+    if (lane !== BACKGROUND_LANE && !load.shared.lanes.has(lane)) {
+      load.shared.lanes.add(lane);
+      load.shared.onJoin?.(lane);
+    }
+    if (!signal) return load.promise as Promise<T>;
 
-    const p = (async () => {
-      try {
-        const value = await loader();
-        this.set(key, value, ttlMs);
-        return value;
-      } finally {
-        this.pending.delete(key);
-      }
-    })();
-    this.pending.set(key, p);
-    return p;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(abortError(signal));
+        load.waiting--;
+        if (load.waiting > 0) return;
+        // Forgotten before it is stopped: whoever asks next must load anew, not join this one.
+        if (this.pending.get(key) === load) this.pending.delete(key);
+        load.controller.abort(cancelled());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      (load.promise as Promise<T>).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  }
+
+  private startLoad<T>(key: string, ttlMs: number, lane: string, loader: () => Promise<T>): Load {
+    const controller = new AbortController();
+    const shared: SharedLoad = { lanes: new Set([lane]) };
+    const promise = runInCall({ lane, signal: controller.signal, shared }, async () => loader()).then((value) => {
+      this.set(key, value, ttlMs);
+      return value;
+    });
+    const load: Load = { promise, waiting: 0, controller, shared };
+    this.pending.set(key, load);
+    const forget = (): void => {
+      if (this.pending.get(key) === load) this.pending.delete(key);
+    };
+    promise.then(forget, forget);
+    return load;
   }
 
   clear(): void {
@@ -82,5 +121,6 @@ export const TTL = {
   metadata: 5 * 60_000,
   whaleCohort: 60_000,
   account: 5_000,
+  accountMode: 60_000,
   heavyAggregation: 60_000,
 } as const;

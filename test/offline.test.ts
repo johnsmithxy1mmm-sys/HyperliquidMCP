@@ -1393,10 +1393,15 @@ test("a deploy with both key env vars empty does not revoke every bootstrap key"
 
 test("hyperliquid client charges the documented info request weights", async () => {
   const charged: number[] = [];
-  const realAcquire = RateLimiter.prototype.acquire;
+  let surcharge = 0;
+  const { acquire: realAcquire, charge: realCharge } = RateLimiter.prototype;
   const realFetch = globalThis.fetch;
-  RateLimiter.prototype.acquire = async function (weight?: number) {
+  RateLimiter.prototype.acquire = async function (weight?: number, hold = 0) {
     charged.push(weight ?? 1);
+    surcharge += hold;
+  };
+  RateLimiter.prototype.charge = (weight: number) => {
+    surcharge += weight;
   };
   globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
     const body = JSON.parse(String(init?.body));
@@ -1410,12 +1415,13 @@ test("hyperliquid client charges the documented info request weights", async () 
     await hl.metaAndAssetCtxs();
     await hl.userFillsByTime("0xabc", 0, 1);
   } finally {
-    RateLimiter.prototype.acquire = realAcquire;
+    Object.assign(RateLimiter.prototype, { acquire: realAcquire, charge: realCharge });
     globalThis.fetch = realFetch;
   }
 
   // Hyperliquid docs: most info requests weigh 20; fill endpoints add 1 per 20 items returned.
-  assert.deepEqual(charged, [20, 20, 2]);
+  assert.deepEqual(charged, [20, 20]);
+  assert.equal(surcharge, 2);
 });
 
 test("a paid hl_smart_money_score call does not make the daily calibration sample skip", async () => {

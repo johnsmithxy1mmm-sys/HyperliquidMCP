@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { resolveCohort } from "../../hl/cohort.js";
-import { fetchCohortAccounts, ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import { loadCohortAccounts, missingWalletsNote, ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
 import { resolveMarket, dexOf } from "../../hl/markets.js";
 import { round } from "../../core/format.js";
 
@@ -35,6 +35,7 @@ export const liquidationMap: ToolDef = {
     cohortAgeSeconds: z.number().nullable(),
     walletsRequested: z.number(),
     walletsQueried: z.number(),
+    walletsFailed: z.number(),
     positionsConsidered: z.number(),
     totalNotionalAtRiskUsd: z.number(),
     nearestDownsideCluster: z.record(z.string(), z.any()).nullable(),
@@ -52,7 +53,8 @@ export const liquidationMap: ToolDef = {
     const market = await resolveMarket(ctx.hl, coinArg);
     const mark = market.markPx;
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, topN);
-    const accounts = await fetchCohortAccounts(ctx, cohort.addresses, dexOf(market.coin));
+    const load = await loadCohortAccounts(ctx, cohort.addresses, dexOf(market.coin));
+    const accounts = load.loaded;
 
     interface Bin {
       lowPct: number;
@@ -114,7 +116,8 @@ export const liquidationMap: ToolDef = {
       summary:
         `${market.coin} liq map (mark $${round(mark, 6)}, ${considered} positions, ` +
         `${accounts.length}/${cohort.addresses.length} wallets loaded, source=${cohort.source}): ` +
-        `$${round(totalNotional, 0)} at risk within ±${maxDistancePct}%.`,
+        `$${round(totalNotional, 0)} at risk within ±${maxDistancePct}%.` +
+        missingWalletsNote(load),
       data: {
         coin: market.coin,
         markPx: round(mark, 6),
@@ -122,6 +125,7 @@ export const liquidationMap: ToolDef = {
         cohortAgeSeconds: cohort.ageSeconds ?? null,
         walletsRequested: cohort.addresses.length,
         walletsQueried: accounts.length,
+        walletsFailed: load.failed,
         positionsConsidered: considered,
         totalNotionalAtRiskUsd: round(totalNotional, 2),
         nearestDownsideCluster: downside[0] ?? null,

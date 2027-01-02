@@ -33,6 +33,7 @@ import {
 import { tierFor, FREE_KEY_STEP, TIERS, PRICING_URL, PRO_TERM_DAYS, type TierName } from "./tiers.js";
 import { buildPaymentRequired, verifyPayment, type SettlementResponse } from "./x402.js";
 import { ipBucket } from "../core/clientIp.js";
+import { envNum } from "../core/env.js";
 import { log } from "../logger.js";
 
 export interface RequestAuth {
@@ -79,14 +80,6 @@ const DAY_MS = 86_400_000;
 
 const INVALID_KEY = "the API key you sent is not valid (mistyped, replaced or revoked).";
 
-const DEFAULT_TRIAL_CALLS = 5;
-
-function trialCallsFromEnv(): number {
-  const raw = process.env.HL_TRIAL_CALLS?.trim();
-  const n = Number(raw);
-  return raw && Number.isInteger(n) && n >= 0 ? n : DEFAULT_TRIAL_CALLS;
-}
-
 /** Trial calls the whole server gives away in a month: IPs are cheap, our upstream budget is not. */
 const MAX_TRIAL_CALLS_TOTAL = 5_000;
 
@@ -106,7 +99,7 @@ export class BillingService {
   constructor(private readonly config: Config) {
     this.db = getDb(config.dbPath);
     this.bootstrapKeysFromEnv();
-    this.trialCalls = trialCallsFromEnv();
+    this.trialCalls = envNum("HL_TRIAL_CALLS");
     this.x402Ready = config.x402.enabled && Boolean(config.x402.payTo);
     if (config.x402.enabled && !this.x402Ready) {
       log.warn("x402 enabled but X402_PAY_TO is not set; x402 flow disabled (would pay to zero address)");

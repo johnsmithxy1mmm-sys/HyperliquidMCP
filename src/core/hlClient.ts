@@ -7,6 +7,7 @@ import type { Config } from "../config.js";
 import { TtlLruCache, TTL } from "./cache.js";
 import { RateLimiter } from "./rateLimiter.js";
 import { postJson } from "./http.js";
+import { currentCall, runInCall } from "./callContext.js";
 import type {
   MetaAndAssetCtxs,
   PerpMeta,
@@ -14,6 +15,7 @@ import type {
   Candle,
   FundingHistoryEntry,
   ClearinghouseState,
+  SpotClearinghouseState,
   OpenOrder,
   UserFill,
   Portfolio,
@@ -30,12 +32,23 @@ const WEIGHT_LIGHT = 2;
 const WEIGHT_INFO = 20;
 const ITEMS_PER_WEIGHT = 20;
 const CANDLES_PER_WEIGHT = 60;
+const MAX_CANDLES = 5_000;
+
+/** One read, all attempts together: a hung Hyperliquid must not keep an agent waiting. */
+const READ_DEADLINE_MS = 20_000;
+
+/** An endpoint that charges for what it returns: 1 per `itemsPerWeight` items, of which it returns at most `maxItems`. */
+interface Surcharge {
+  itemsPerWeight: number;
+  maxItems: number;
+}
 
 /** Hyperliquid promises only a user's 10,000 most recent fills, however they are paged; it may serve more. */
 export const MAX_AVAILABLE_FILLS = 10_000;
 const TIME_RANGE_PAGE_LIMIT = 500;
 const FUNDING_MAX_PAGES = 10;
 export const FILLS_PAGE_LIMIT = 2000;
+const FILLS_SURCHARGE: Surcharge = { itemsPerWeight: ITEMS_PER_WEIGHT, maxItems: FILLS_PAGE_LIMIT };
 /**
  * Hard bound on paging so one wallet can never monopolize the weight budget.
  * One more than 10,000 / 2,000 pages need: pages overlap by at least one fill.
@@ -50,18 +63,27 @@ export class HyperliquidClient {
     this.limiter = new RateLimiter(config.rateWeightPerMin);
   }
 
-  private async info<T>(body: Record<string, unknown>, weight = WEIGHT_INFO, itemsPerWeight?: number): Promise<T> {
-    await this.limiter.acquire(weight);
-    const res = await postJson<T>(this.config.infoBaseUrl, body, {
-      timeoutMs: this.config.requestTimeoutMs,
-      maxRetries: this.config.maxRetries,
-      // Hyperliquid weighs every HTTP request, retries included.
-      onRetry: () => this.limiter.acquire(weight),
-    });
-    // The per-item surcharge is only known once the response is in.
-    const extra = itemsPerWeight && Array.isArray(res) ? Math.floor(res.length / itemsPerWeight) : 0;
-    if (extra > 0) await this.limiter.acquire(extra);
-    return res;
+  private async info<T>(body: Record<string, unknown>, weight = WEIGHT_INFO, surcharge?: Surcharge): Promise<T> {
+    const call = currentCall();
+    // The surcharge is only known once the response is in. Its maximum is held until then: fifty
+    // such requests let through together would leave every other client a debt of minutes to wait out.
+    const held = surcharge ? Math.floor(surcharge.maxItems / surcharge.itemsPerWeight) : 0;
+    await this.limiter.acquire(weight, held);
+    let actual = 0;
+    try {
+      const res = await postJson<T>(this.config.infoBaseUrl, body, {
+        timeoutMs: this.config.requestTimeoutMs,
+        maxRetries: this.config.maxRetries,
+        signal: call.signal,
+        deadlineMs: READ_DEADLINE_MS,
+        // Hyperliquid weighs every HTTP request, retries included.
+        onRetry: (signal) => runInCall({ ...call, signal }, () => this.limiter.acquire(weight)),
+      });
+      if (surcharge && Array.isArray(res)) actual = Math.floor(res.length / surcharge.itemsPerWeight);
+      return res;
+    } finally {
+      if (actual !== held) this.limiter.charge(actual - held);
+    }
   }
 
   // ---- Metadata / markets ----------------------------------------------------
@@ -111,7 +133,10 @@ export class HyperliquidClient {
   candles(coin: string, interval: string, startTime: number, endTime: number): Promise<Candle[]> {
     const key = `candles:${coin}:${interval}:${startTime}:${endTime}`;
     return this.cache.getOrLoad(key, TTL.candles, () =>
-      this.info<Candle[]>({ type: "candleSnapshot", req: { coin, interval, startTime, endTime } }, WEIGHT_INFO, CANDLES_PER_WEIGHT),
+      this.info<Candle[]>({ type: "candleSnapshot", req: { coin, interval, startTime, endTime } }, WEIGHT_INFO, {
+        itemsPerWeight: CANDLES_PER_WEIGHT,
+        maxItems: MAX_CANDLES,
+      }),
     );
   }
 
@@ -131,7 +156,10 @@ export class HyperliquidClient {
     for (let page = 0; page < FUNDING_MAX_PAGES; page++) {
       const body: Record<string, unknown> = { type: "fundingHistory", coin, startTime: cursor };
       if (endTime !== undefined) body.endTime = endTime;
-      const batch = await this.info<FundingHistoryEntry[]>(body, WEIGHT_INFO, ITEMS_PER_WEIGHT);
+      const batch = await this.info<FundingHistoryEntry[]>(body, WEIGHT_INFO, {
+        itemsPerWeight: ITEMS_PER_WEIGHT,
+        maxItems: TIME_RANGE_PAGE_LIMIT,
+      });
       if (!Array.isArray(batch) || batch.length === 0) break;
       all.push(...batch);
       if (batch.length < TIME_RANGE_PAGE_LIMIT) break;
@@ -151,6 +179,19 @@ export class HyperliquidClient {
     );
   }
 
+  /** "unifiedAccount", "portfolioMargin", or a mode with separate spot and perp balances. */
+  userAbstraction(user: string): Promise<string> {
+    return this.cache.getOrLoad(`mode:${user.toLowerCase()}`, TTL.accountMode, () =>
+      this.info<string>({ type: "userAbstraction", user }),
+    );
+  }
+
+  spotClearinghouseState(user: string): Promise<SpotClearinghouseState> {
+    return this.cache.getOrLoad(`spot:${user.toLowerCase()}`, TTL.account, () =>
+      this.info<SpotClearinghouseState>({ type: "spotClearinghouseState", user }, WEIGHT_LIGHT),
+    );
+  }
+
   openOrders(user: string, dex?: string): Promise<OpenOrder[]> {
     return this.cache.getOrLoad(`oo:${user.toLowerCase()}:${dex ?? ""}`, TTL.account, () =>
       this.info<OpenOrder[]>({ type: "frontendOpenOrders", user, ...(dex ? { dex } : {}) }),
@@ -159,7 +200,7 @@ export class HyperliquidClient {
 
   userFills(user: string): Promise<UserFill[]> {
     return this.cache.getOrLoad(`fills:${user.toLowerCase()}`, TTL.account, () =>
-      this.info<UserFill[]>({ type: "userFills", user }, WEIGHT_INFO, ITEMS_PER_WEIGHT),
+      this.info<UserFill[]>({ type: "userFills", user }, WEIGHT_INFO, FILLS_SURCHARGE),
     );
   }
 
@@ -184,7 +225,7 @@ export class HyperliquidClient {
     for (let page = 0; page < FILLS_MAX_PAGES; page++) {
       const body: Record<string, unknown> = { type: "userFillsByTime", user, startTime: cursor, aggregateByTime: false };
       if (endTime !== undefined) body.endTime = endTime;
-      const batch = await this.info<UserFill[]>(body, WEIGHT_INFO, ITEMS_PER_WEIGHT);
+      const batch = await this.info<UserFill[]>(body, WEIGHT_INFO, FILLS_SURCHARGE);
       if (!Array.isArray(batch) || batch.length === 0) break;
 
       // Pages overlap on `time`, so dedupe by the fill's unique id.

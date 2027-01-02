@@ -13,6 +13,7 @@
 import type { Config } from "../config.js";
 import type { CohortStore } from "../store/cohortStore.js";
 import { candidatePool, rankCohort, type CohortStrategy, type RawLeaderboardRow } from "./cohortRank.js";
+import { envNum } from "../core/env.js";
 import { log } from "../logger.js";
 
 const LEADERBOARD_STRATEGIES = ["accountValue", "pnlMonth", "pnlAllTime"] as const;
@@ -27,14 +28,9 @@ export function cohortStrategy(): CohortStrategy | typeof OPEN_POSITIONS {
   return known ?? OPEN_POSITIONS;
 }
 
-export function envNum(name: string, def: number): number {
-  const v = Number(process.env[name]);
-  return Number.isFinite(v) && v > 0 ? v : def;
-}
-
-/** HL_WHALE_SNAPSHOT_MIN. At most an hour apart: a 1h change needs a snapshot about that old. */
+/** At most an hour apart (see env.ts). */
 export function snapshotPeriodMin(): number {
-  return Math.min(60, Math.max(5, envNum("HL_WHALE_SNAPSHOT_MIN", 15)));
+  return envNum("HL_WHALE_SNAPSHOT_MIN");
 }
 
 /** The leaderboard is about 40 MB: far more than HL_REQUEST_TIMEOUT_MS allows for. */
@@ -67,7 +63,7 @@ export class CohortRefresher {
     this.started = true;
     // Hourly by default: the leaderboard moves slowly and the endpoint is
     // unofficial — no reason to hammer it.
-    const periodMs = Math.max(15 * 60_000, envNum("HL_COHORT_REFRESH_MIN", 60) * 60_000);
+    const periodMs = envNum("HL_COHORT_REFRESH_MIN") * 60_000;
     log.info("cohort refresher started", { periodMs, url: this.config.leaderboardUrl });
     if (!(await this.cycle(periodMs))) this.onLateLoad = onLateLoad;
   }
@@ -121,7 +117,7 @@ export class CohortRefresher {
         return 0;
       }
 
-      const minAccountValue = envNum("HL_COHORT_MIN_EQUITY", 50_000);
+      const minAccountValue = envNum("HL_COHORT_MIN_EQUITY");
       const pool = candidatePool(rows, minAccountValue);
       if (pool.length === 0) {
         log.warn("cohort refresh: nothing passed filters", { rows: rows.length });
@@ -134,7 +130,7 @@ export class CohortRefresher {
         log.info("whale candidates refreshed", { wallets: pool.length, fromRows: rows.length });
         return pool.length;
       }
-      const ranked = rankCohort(rows, { strategy, topN: envNum("HL_COHORT_SIZE", 60), minAccountValue });
+      const ranked = rankCohort(rows, { strategy, topN: envNum("HL_COHORT_SIZE"), minAccountValue });
       this.store.replace(ranked, strategy);
       log.info("cohort refreshed", { wallets: ranked.length, strategy, fromRows: rows.length });
       return ranked.length;

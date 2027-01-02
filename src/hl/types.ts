@@ -15,6 +15,8 @@ export interface AssetMeta {
 
 export interface PerpMeta {
   universe: AssetMeta[];
+  /** Spot token index of the dex's collateral (0 = USDC). */
+  collateralToken?: number;
 }
 
 export interface AssetCtx {
@@ -95,6 +97,26 @@ export interface ClearinghouseState {
   withdrawable: string;
   assetPositions: AssetPosition[];
   time: number;
+}
+
+export interface SpotBalance {
+  coin: string;
+  token: number;
+  total: string;
+  hold: string;
+  entryNtl: string;
+  /** Present on tokens that count as collateral in portfolio margin. */
+  ltv?: string;
+  supplied?: string;
+  borrowed?: string;
+}
+
+/** spotClearinghouseState; the last two fields come only for unified and portfolio-margin accounts. */
+export interface SpotClearinghouseState {
+  balances: SpotBalance[];
+  /** [token index, amount left before liquidation] */
+  tokenToAvailableAfterMaintenance?: Array<[number, string]>;
+  portfolioMarginRatio?: string;
 }
 
 export interface OpenOrder {

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { resolveCohort } from "../../hl/cohort.js";
 import {
-  fetchCohortAccounts, aggregateByCoin, changesSince, cohortSizeFor, noHistoryNote, recordOnCall, snapshotSource,
+  loadCohortAccounts, missingWalletsNote, aggregateByCoin, changesSince, cohortSizeFor, noHistoryNote, recordOnCall, snapshotSource,
   ANALYTICS_DISCLAIMER,
 } from "../../hl/whales.js";
 import { resolveDexArg } from "../../hl/account.js";
@@ -39,6 +39,7 @@ export const whaleFlowAlerts: ToolDef = {
   outputSchema: {
     source: z.string(),
     walletsQueried: z.number(),
+    walletsFailed: z.number(),
     walletsRequested: z.number(),
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
@@ -60,7 +61,8 @@ export const whaleFlowAlerts: ToolDef = {
     const lookbackMs = lookbackMinutes * 60_000;
 
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, size.topN);
-    const accounts = await fetchCohortAccounts(ctx, cohort.addresses, dex);
+    const load = await loadCohortAccounts(ctx, cohort.addresses, dex);
+    const accounts = load.loaded;
     const held = aggregateByCoin(accounts);
     const now = Date.now();
     const { walletsCompared, baselineAgeMinutes, flows } = changesSince(
@@ -85,13 +87,16 @@ export const whaleFlowAlerts: ToolDef = {
       }));
 
     return {
-      summary: baselineFound
-        ? `${alerts.length} whale flow alert(s) ≥ $${thresholdUsd} over ~${baselineAgeMinutes}m ` +
-          `(${walletsCompared}/${cohort.addresses.length} wallets compared).`
-        : `No baseline ~${lookbackMinutes}m old yet. ${noHistoryNote(snapshots, accounts.length)}`,
+      summary:
+        (baselineFound
+          ? `${alerts.length} whale flow alert(s) ≥ $${thresholdUsd} over ~${baselineAgeMinutes}m ` +
+            `(${walletsCompared}/${cohort.addresses.length} wallets compared).`
+          : `No baseline ~${lookbackMinutes}m old yet. ${noHistoryNote(snapshots)}`) +
+        missingWalletsNote(load),
       data: {
         source: cohort.source,
         walletsQueried: accounts.length,
+        walletsFailed: load.failed,
         walletsRequested: cohort.addresses.length,
         dex: dex ?? "main",
         walletsCappedTo: size.cappedTo,
@@ -100,7 +105,7 @@ export const whaleFlowAlerts: ToolDef = {
         walletsCompared,
         baselineAgeMinutes,
         snapshots,
-        note: baselineFound ? null : noHistoryNote(snapshots, accounts.length),
+        note: baselineFound ? null : noHistoryNote(snapshots),
         alerts,
         disclaimer: ANALYTICS_DISCLAIMER,
       },

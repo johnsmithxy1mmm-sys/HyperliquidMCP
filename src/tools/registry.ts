@@ -21,6 +21,8 @@ import type { WebhookSender } from "../webhook/webhooks.js";
 import type { SettlementResponse } from "../billing/x402.js";
 import { FREE_KEY_STEP } from "../billing/tiers.js";
 import { ToolError } from "../core/errors.js";
+import { cancelled, runInCall, tracked, type CallContext } from "../core/callContext.js";
+import { ipBucket } from "../core/clientIp.js";
 import { randomBytes } from "node:crypto";
 import { log } from "../logger.js";
 
@@ -169,6 +171,14 @@ function trialEligible(def: ToolDef): boolean {
   return def.tier === "premium" && def.annotations.readOnlyHint === true && !def.requiresSubject && !def.payOnly;
 }
 
+/** One queue lane per client: its key, or without one its network. */
+function callContextFor(def: ToolDef, ctx: ToolContext, signal?: AbortSignal): CallContext {
+  const lane =
+    ctx.subject && ctx.subject !== "anon" ? ctx.subject : ctx.clientIp ? ipBucket(ctx.clientIp) : "local";
+  // An order, and the slices a TWAP sends later, must not depend on the client staying connected.
+  return def.tier === "trading" ? { lane } : { lane, signal };
+}
+
 /** Register a single tool onto the server, wrapping billing + error handling. */
 export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext): void {
   server.registerTool(
@@ -184,7 +194,7 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
       annotations: { title: def.title, ...def.annotations },
     },
     // The SDK validates args against inputSchema before calling us.
-    async (args: Record<string, unknown>, extra?: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
+    tracked(async (args: Record<string, unknown>, extra?: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
       let charge: Charge | undefined;
       let undo: (() => void) | undefined;
       let reference: string | undefined;
@@ -212,14 +222,15 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
         } else if (def.tier === "premium") {
           charge = await ctx.authorize(def.name, { payment, trialEligible: trialEligible(def) });
         }
-        const { summary, data, onDelivered, onUndelivered, reference: ref } = await def.run(args ?? {}, ctx);
+        const { summary, data, onDelivered, onUndelivered, reference: ref } = await runInCall(
+          callContextFor(def, ctx, extra?.signal),
+          () => def.run(args ?? {}, ctx),
+        );
         undo = onUndelivered;
         reference = ref;
         // The SDK drops the response of a cancelled or disconnected request, so
         // charging for it would take money for a result nobody receives.
-        if (extra?.signal?.aborted) {
-          throw new ToolError("cancelled", "The request was cancelled before its result was delivered; not charged.");
-        }
+        if (extra?.signal?.aborted) throw cancelled();
         // Checked before settling: a client that validates would drop this answer
         // after paying for it.
         const valid = def.outputSchema && z.object(def.outputSchema).safeParse(data);
@@ -261,7 +272,7 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
         undo?.();
         return toErrorResult(err, def.name);
       }
-    },
+    }),
   );
 }
 
