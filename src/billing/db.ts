@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { TierName } from "./tiers.js";
+import { deleteKeyData, hasTable, moveKeyData, type KeyDataCounts } from "./keyData.js";
 import { log } from "../logger.js";
 
 export interface KeyRow {
@@ -70,6 +71,15 @@ export function migrateApiKeys(database: Database.Database): void {
   const cols = database.prepare(`PRAGMA table_info(api_keys)`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === "expires_at")) {
     database.exec(`ALTER TABLE api_keys ADD COLUMN expires_at INTEGER`);
+  }
+  // Hash of the IPv6 /48 a key was given to; NULL for IPv4 and for keys given before 1.18.
+  const grantCols = database.prepare(`PRAGMA table_info(free_key_grants)`).all() as Array<{ name: string }>;
+  if (grantCols.length > 0 && !grantCols.some((c) => c.name === "network")) {
+    database.exec(`ALTER TABLE free_key_grants ADD COLUMN network TEXT`);
+  }
+  // When a call with the key was last paid for over x402: such calls are not in usage_counters.
+  if (grantCols.length > 0 && !grantCols.some((c) => c.name === "last_paid_at")) {
+    database.exec(`ALTER TABLE free_key_grants ADD COLUMN last_paid_at INTEGER`);
   }
   database.exec(`
     CREATE TABLE IF NOT EXISTS pro_purchases (
@@ -247,12 +257,12 @@ export function hasPaymentId(database: Database.Database, paymentId: string): bo
 
 /** Returns true if the payment id is new (and records it); false if already consumed. */
 export function consumePaymentId(database: Database.Database, paymentId: string): boolean {
-  try {
-    database.prepare(`INSERT INTO x402_payments (payment_id, created_at) VALUES (?, ?)`).run(paymentId, Date.now());
-    return true;
-  } catch {
-    return false; // primary-key conflict => replay
-  }
+  // Only the conflict means a replay; any other failure throws, or a full disk would read as "already used".
+  return (
+    database
+      .prepare(`INSERT INTO x402_payments (payment_id, created_at) VALUES (?, ?) ON CONFLICT(payment_id) DO NOTHING`)
+      .run(paymentId, Date.now()).changes > 0
+  );
 }
 
 /**
@@ -284,6 +294,55 @@ export function countFreeKeyGrants(database: Database.Database): number {
   return (database.prepare(`SELECT COUNT(*) AS c FROM free_key_grants`).get() as { c: number }).c;
 }
 
+/** Fingerprint a self-serve key was given to: it outlives the key when that is replaced. */
+export function fingerprintOf(database: Database.Database, keyHash: string): string | undefined {
+  return database.prepare(`SELECT fingerprint FROM free_key_grants WHERE key_hash = ?`).pluck().get(keyHash) as string | undefined;
+}
+
+/** Note a call paid for over x402, so that its key does not count as idle. */
+export function markPaidCall(database: Database.Database, keyHash: string, now = Date.now()): void {
+  database.prepare(`UPDATE free_key_grants SET last_paid_at = ? WHERE key_hash = ?`).run(now, keyHash);
+}
+
+/** Self-serve keys given to one network (see recordFreeKeyGrant). */
+export function countNetworkGrants(database: Database.Database, network: string): number {
+  return (database.prepare(`SELECT COUNT(*) AS c FROM free_key_grants WHERE network = ?`).get(network) as { c: number }).c;
+}
+
+/** A key the operator set up or somebody paid for is never replaced, released or emptied. */
+const DISPOSABLE_KEY = `tier = 'free' AND COALESCE(label, '') NOT LIKE '%-bootstrap'`;
+
+/**
+ * Release self-serve keys nobody uses, with their data: granted before last
+ * month began, not one counted or paid call since, and no Telegram or webhook, which
+ * would deliver alerts without a call. Anyone who called last month keeps the
+ * key, so a month's first day resets nobody. Returns how many were released.
+ */
+export function releaseIdleFreeKeys(database: Database.Database, now = Date.now()): number {
+  const d = new Date(now);
+  const lastMonth = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1));
+  const delivers = ["telegram_links", "webhooks"].filter((t) => hasTable(database, t));
+  const tx = database.transaction(() => {
+    const idle = database
+      .prepare(
+        `SELECT g.key_hash FROM free_key_grants g
+         WHERE MAX(g.granted_at, COALESCE(g.last_paid_at, 0)) < ?
+           AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.key_hash = g.key_hash AND NOT (${DISPOSABLE_KEY}))
+           AND NOT EXISTS (SELECT 1 FROM usage_counters u WHERE u.key_hash = g.key_hash AND u.period >= ? AND u.count > 0)
+           ${delivers.map((t) => `AND NOT EXISTS (SELECT 1 FROM ${t} t WHERE t.subject = g.key_hash)`).join(" ")}`,
+      )
+      .pluck()
+      .all(lastMonth.getTime(), lastMonth.toISOString().slice(0, 7)) as string[];
+    for (const keyHash of idle) {
+      deleteKeyData(database, keyHash);
+      database.prepare(`DELETE FROM api_keys WHERE key_hash = ?`).run(keyHash);
+      database.prepare(`DELETE FROM free_key_grants WHERE key_hash = ?`).run(keyHash);
+    }
+    return idle.length;
+  });
+  return tx();
+}
+
 /**
  * Record a self-serve free key for a fingerprint, replacing any previous one.
  *
@@ -291,20 +350,31 @@ export function countFreeKeyGrants(database: Database.Database): number {
  * hash. Without the transfer, "lose the key, ask again" would be a free quota
  * reset — one requester could mint an unlimited number of 100-call allowances.
  * Atomic so a crash can never leave a live old key beside a fresh counter.
+ *
+ * The old key's alerts, Telegram and webhook move only if that very key was
+ * presented (`presentedKeyHash`): a fingerprint is just an address, which
+ * several people may share. Otherwise they are deleted with it.
  */
 export function recordFreeKeyGrant(
   database: Database.Database,
   fingerprint: string,
   newKeyHash: string,
   now = Date.now(),
-): void {
+  opts: { presentedKeyHash?: string; network?: string } = {},
+): { replaced: boolean; carriedOver: KeyDataCounts | null } {
   const tx = database.transaction(() => {
     const prior = getFreeKeyGrant(database, fingerprint);
-    if (prior) {
-      // Deleted, not disabled: its usage moves to the new key below, so a dead
-      // row per re-issue would only grow the table.
-      database.prepare(`DELETE FROM api_keys WHERE key_hash = ? AND tier = 'free'`).run(prior.keyHash);
+    const priorKey = prior && getKey(database, prior.keyHash);
+    // Deleted, not disabled: its usage moves to the new key below, so a dead
+    // row per re-issue would only grow the table.
+    const deleted = prior && database.prepare(`DELETE FROM api_keys WHERE key_hash = ? AND ${DISPOSABLE_KEY}`).run(prior.keyHash).changes > 0;
+    const replaced = prior !== undefined && (deleted || !priorKey);
+    let carriedOver: KeyDataCounts | null = null;
+    if (prior && replaced) {
       database.prepare(`UPDATE usage_counters SET key_hash = ? WHERE key_hash = ?`).run(newKeyHash, prior.keyHash);
+      const isOwner = opts.presentedKeyHash === prior.keyHash && priorKey?.disabled === 0;
+      if (isOwner) carriedOver = moveKeyData(database, prior.keyHash, newKeyHash);
+      else deleteKeyData(database, prior.keyHash);
     }
     database
       .prepare(
@@ -316,6 +386,8 @@ export function recordFreeKeyGrant(
            grants = grants + 1`,
       )
       .run(fingerprint, newKeyHash, now);
+    if (opts.network) database.prepare(`UPDATE free_key_grants SET network = ? WHERE fingerprint = ?`).run(opts.network, fingerprint);
+    return { replaced, carriedOver };
   });
-  tx();
+  return tx();
 }

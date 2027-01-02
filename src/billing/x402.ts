@@ -270,7 +270,15 @@ export async function verifyPayment(
     // Reserve BEFORE settling. Settling first and checking for a replay
     // afterwards means a caller whose payload we have already seen gets charged
     // again and then refused — taking money for a call we do not serve.
-    if (!consumePaymentId(db, reservationId)) return { ok: false, reason: "payment_replayed" };
+    let fresh: boolean;
+    try {
+      fresh = consumePaymentId(db, reservationId);
+    } catch (err) {
+      // Nothing was settled, so the payer may simply retry.
+      log.error("x402 payment could not be reserved", { err: String(err) });
+      return { ok: false, reason: "server_storage_error" };
+    }
+    if (!fresh) return { ok: false, reason: "payment_replayed" };
     if (payer) pendingByPayer.set(payer, (pendingByPayer.get(payer) ?? 0) + 1);
     const receipt = { network: read.request.paymentRequirements.network, payer: typeof auth?.from === "string" ? auth.from : undefined };
     return { ok: true, charge: reservedCharge(db, base, body, reservationId, payer, requirements, receipt) };

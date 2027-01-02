@@ -5,6 +5,7 @@
  */
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
+import { assertLiveOwner } from "../billing/keyData.js";
 
 const LINK_CODE_TTL_MS = 15 * 60_000;
 
@@ -25,6 +26,7 @@ export class TelegramStore {
   }
 
   createLinkCode(subject: string, now = Date.now()): string {
+    assertLiveOwner(this.db, subject);
     const code = randomBytes(8).toString("hex");
     this.db.prepare(`DELETE FROM telegram_codes WHERE expires_at < ?`).run(now);
     this.db.prepare(`INSERT INTO telegram_codes (code, subject, expires_at) VALUES (?, ?, ?)`).run(code, subject, now + LINK_CODE_TTL_MS);

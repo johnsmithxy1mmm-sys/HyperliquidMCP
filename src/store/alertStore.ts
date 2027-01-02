@@ -3,6 +3,7 @@
  */
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { assertLiveOwner, hasTable, liveOwnerSql } from "../billing/keyData.js";
 import type { AlertRecord, AlertType, AlertParams, FiredEvent } from "../alerts/types.js";
 
 interface AlertRow {
@@ -18,7 +19,12 @@ interface AlertRow {
 }
 
 export class AlertStore {
+  private readonly activeSql: string;
+
   constructor(private readonly db: Database.Database) {
+    // Keys live in the billing tables, which a database without billing does not have.
+    this.activeSql =
+      `SELECT * FROM alerts WHERE enabled = 1` + (hasTable(db, "api_keys") ? ` AND ${liveOwnerSql("alerts.subject")}` : "");
     db.exec(`
       CREATE TABLE IF NOT EXISTS alerts (
         id              TEXT PRIMARY KEY,
@@ -46,6 +52,7 @@ export class AlertStore {
   }
 
   create(subject: string, type: AlertType, params: AlertParams, cooldownMinutes: number): AlertRecord {
+    assertLiveOwner(this.db, subject);
     const id = randomUUID();
     const now = Date.now();
     this.db
@@ -67,16 +74,19 @@ export class AlertStore {
     };
   }
 
+  /** Never throws: one unreadable row must not take every other alert with it. */
   private map(r: AlertRow): AlertRecord {
+    const params = readParams(r.params);
     return {
       id: r.id,
       subject: r.subject,
       type: r.type as AlertType,
-      params: JSON.parse(r.params) as AlertParams,
+      params: params ?? {},
+      ...(params ? {} : { broken: true }),
       enabled: r.enabled === 1,
       cooldownMinutes: r.cooldown_minutes,
       lastFiredAt: r.last_fired_at,
-      lastState: r.last_state ? JSON.parse(r.last_state) : null,
+      lastState: r.last_state ? readJson(r.last_state) : null,
       createdAt: r.created_at,
     };
   }
@@ -87,8 +97,15 @@ export class AlertStore {
     );
   }
 
-  listActive(): AlertRecord[] {
-    return (this.db.prepare(`SELECT * FROM alerts WHERE enabled = 1`).all() as AlertRow[]).map((r) => this.map(r));
+  /**
+   * Alerts to evaluate (those of disabled and missing keys are not), unreadable
+   * ones included and marked `broken`; with `ids`, only the ones listed.
+   */
+  listActive(ids?: string[]): AlertRecord[] {
+    const rows = ids
+      ? this.db.prepare(`${this.activeSql} AND id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids))
+      : this.db.prepare(this.activeSql).all();
+    return (rows as AlertRow[]).map((r) => this.map(r));
   }
 
   /** Returns true if a row was deleted (ownership enforced by subject). */
@@ -134,7 +151,7 @@ export class AlertStore {
       subject: r.subject,
       at: r.at,
       message: r.message,
-      payload: JSON.parse(r.payload) as Record<string, unknown>,
+      payload: (readJson(r.payload) ?? {}) as Record<string, unknown>,
     }));
   }
 
@@ -144,4 +161,21 @@ export class AlertStore {
       .prepare(`UPDATE fired_events SET acked = 1 WHERE subject = ? AND acked = 0 AND id <= ?`)
       .run(subject, eventId).changes;
   }
+}
+
+function readJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+/** Stored params, or undefined when they are not what create() writes. */
+function readParams(s: string): AlertParams | undefined {
+  const p = readJson(s) as AlertParams | null;
+  if (typeof p !== "object" || p === null) return undefined;
+  if (p.coin !== undefined && typeof p.coin !== "string") return undefined;
+  if (p.cohort !== undefined && !(Array.isArray(p.cohort) && p.cohort.every((a) => typeof a === "string"))) return undefined;
+  return p;
 }

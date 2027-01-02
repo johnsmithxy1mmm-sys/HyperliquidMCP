@@ -28,3 +28,9 @@ export function ipBucket(ip: string): string {
       : [...headGroups, ...Array<string>(8 - headGroups.length - tailGroups.length).fill("0"), ...tailGroups];
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
 }
+
+/** The /48 of an IPv6 client, the block one site usually gets; undefined for IPv4. */
+export function ipv6Network(ip: string): string | undefined {
+  const bucket = ipBucket(ip);
+  return bucket.endsWith("::/64") ? `${bucket.split(":").slice(0, 3).join(":")}::/48` : undefined;
+}

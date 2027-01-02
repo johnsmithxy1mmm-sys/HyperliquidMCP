@@ -1,19 +1,21 @@
 /** Who may call a premium tool: trial calls without a key, and what each refusal says. */
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Config } from "../src/config.js";
 import { collectAdminStats, currentPeriod } from "../src/admin/stats.js";
-import { getDb, upsertKey } from "../src/billing/db.js";
+import { getDb, releaseIdleFreeKeys, upsertKey } from "../src/billing/db.js";
 import { BillingService, type RequestAuth } from "../src/billing/service.js";
 import { PRICING_URL } from "../src/billing/tiers.js";
 import { ToolError } from "../src/core/errors.js";
 import { buyPro } from "../src/tools/free/buyPro.js";
 import { ALL_TOOLS, PREMIUM_TOOLS } from "../src/tools/index.js";
 import { registerTool, type ToolContext, type ToolDef } from "../src/tools/registry.js";
+import { AlertStore } from "../src/store/alertStore.js";
 
 const dbPath = join(mkdtempSync(join(tmpdir(), "hypersignal-access-")), "test.db");
 const configWith = (x402Enabled: boolean) =>
@@ -31,7 +33,7 @@ const premium = (run: ToolDef["run"] = async () => ({ summary: "the goods", data
 });
 
 /** Registers `def` for one caller; returns a function that makes one call. */
-function caller(auth: RequestAuth, def: ToolDef = premium(), { x402 = false, ctx = {} }: { x402?: boolean; ctx?: Partial<ToolContext> } = {}) {
+function caller(auth: RequestAuth, def: ToolDef = premium(), { x402 = false, ctx = {}, args = {} }: { x402?: boolean; ctx?: Partial<ToolContext>; args?: object } = {}) {
   const config = configWith(x402);
   const billing = new BillingService(config);
   let handler!: (args: Record<string, unknown>) => Promise<any>;
@@ -39,7 +41,7 @@ function caller(auth: RequestAuth, def: ToolDef = premium(), { x402 = false, ctx
   registerTool(server, def, {
     mode: "http", config, billing, subject: billing.subjectFor(auth), authorize: billing.authorizerFor(auth), ...ctx,
   } as unknown as ToolContext);
-  return () => handler({});
+  return () => handler({ ...args });
 }
 
 const callTimes = async (call: () => Promise<any>, n: number) => {
@@ -162,6 +164,38 @@ test("a wrong key is called wrong by tools that need an owner too", async () => 
   assert.notEqual(wrong.structuredContent.message, none.structuredContent.message);
 });
 
+test("an expired Pro key and a used-up free key can still list and delete their own alerts, uncounted", async () => {
+  const billing = new BillingService(configWith(false));
+  const alerts = new AlertStore(db);
+  const ctx = { store: { alerts } } as unknown as Partial<ToolContext>;
+  const tool = (name: string) => PREMIUM_TOOLS.find((t) => t.name === name) as ToolDef;
+  const calls = (keyHash: string) => db.prepare(`SELECT COALESCE(SUM(count), 0) FROM usage_counters WHERE key_hash = ?`).pluck().get(keyHash);
+  upsertKey(db, "someone-else", "free", "self-serve");
+  const foreign = alerts.create("someone-else", "price_move", { coin: "BTC" }, 60);
+
+  for (const [name, reason] of [["manage-expired", "key_expired"], ["manage-used-up", "quota_exhausted"]]) {
+    const { rawKey: apiKey } = billing.issueFreeKey(name);
+    const keyHash = db.prepare(`SELECT key_hash FROM free_key_grants WHERE fingerprint = ?`).pluck().get(name) as string;
+    if (reason === "key_expired") db.prepare(`UPDATE api_keys SET tier='pro', label='pro-x402', expires_at=? WHERE key_hash=?`).run(Date.now() - 1000, keyHash);
+    else db.prepare(`INSERT INTO usage_counters VALUES (?, ?, 'hl_test', 100)`).run(keyHash, currentPeriod());
+    const own = alerts.create(keyHash, "price_move", { coin: "BTC" }, 60);
+    const before = calls(keyHash);
+    const run = (toolName: string, args = {}) => caller({ apiKey }, tool(toolName), { ctx, args })();
+
+    assert.equal((await run("hl_list_alerts")).structuredContent.count, 1);
+    await run("hl_delete_alert", { id: foreign.id });
+    assert.equal(alerts.list("someone-else").length, 1, "another key's alert stays");
+    assert.notEqual((await run("hl_delete_alert", { id: own.id })).isError, true);
+    assert.equal(alerts.list(keyHash).length, 0);
+    assert.equal(calls(keyHash), before, "nothing was counted");
+    assert.equal(reasonOf(await run("hl_poll_alerts")), reason);
+    assert.equal(reasonOf(await run("hl_create_alert", { type: "price_move", coin: "BTC" })), reason);
+  }
+  for (const name of ["hl_list_alerts", "hl_delete_alert"]) {
+    assert.equal((await caller({}, tool(name), { ctx, args: { id: foreign.id } })()).structuredContent.error, "auth_required");
+  }
+});
+
 test("trial calls cover read-only premium tools without an owner; alerts and buying Pro are out", async () => {
   const eligible: string[] = [];
   for (const def of ALL_TOOLS) {
@@ -242,4 +276,66 @@ test("the server gives away at most 5,000 trial calls a month in all", async () 
   } finally {
     mock.timers.reset();
   }
+});
+
+/** One caller whose every call carries the same x402 payment, and a facilitator that accepts it. */
+async function withPayment(nonceByte: string, apiKey: string | undefined, body: (pay: () => Promise<any>, settled: () => number) => Promise<void>) {
+  const payTo = "0x000000000000000000000000000000000000beef";
+  const authorization = { from: `0x${"11".repeat(20)}`, to: payTo, value: "10000", validAfter: "0", validBefore: "9999999999", nonce: `0x${nonceByte.repeat(32)}` };
+  const xPayment = Buffer.from(
+    JSON.stringify({ x402Version: 1, scheme: "exact", network: "base", payload: { signature: "0xsig", authorization } }),
+  ).toString("base64");
+  const config = configWith(true);
+  const paid = { ...config, x402: { ...config.x402, facilitatorUrl: "http://facilitator.test" } } as Config;
+  const billing = new BillingService(paid);
+  const auth = { xPayment, apiKey };
+  const pay = caller(auth, premium(), { ctx: { config: paid, billing, authorize: billing.authorizerFor(auth) } });
+  let settled = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    if (!String(url).endsWith("/settle")) return new Response(JSON.stringify({ isValid: true }));
+    settled++;
+    return new Response(JSON.stringify({ success: true, transaction: "0xtx", network: "base", payer: "0xpayer" }));
+  }) as typeof fetch;
+  try {
+    await body(pay, () => settled);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+test("a database failure while reserving a payment is not called a replay, settles nothing, and the payment works later", async () => {
+  await withPayment("22", undefined, async (pay, settled) => {
+    db.exec(`CREATE TRIGGER broken BEFORE INSERT ON x402_payments BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+    let failed: any;
+    try {
+      failed = await pay();
+    } finally {
+      db.exec(`DROP TRIGGER broken`);
+    }
+    assert.equal(reasonOf(failed), "server_storage_error");
+    assert.equal(settled(), 0);
+
+    assert.notEqual((await pay()).isError, true);
+    assert.equal(reasonOf(await pay()), "payment_replayed");
+    assert.equal(settled(), 1);
+  });
+});
+
+test("a key whose calls are paid for one by one is in use: it is not released as idle, and its quota stays whole", async () => {
+  const DAY = 86_400_000;
+  const billing = new BillingService(configWith(false));
+  const [payer, idle] = ["paying-key", "idle-key"].map((name) => {
+    const { rawKey } = billing.issueFreeKey(name, Date.now() - 90 * DAY);
+    return { rawKey, keyHash: createHash("sha256").update(rawKey).digest("hex") };
+  });
+  await withPayment("33", payer.rawKey, async (pay) => assert.notEqual((await pay()).isError, true));
+
+  releaseIdleFreeKeys(db);
+
+  const known = (k: { keyHash: string }) => db.prepare(`SELECT 1 FROM api_keys WHERE key_hash = ?`).get(k.keyHash) !== undefined;
+  assert.deepEqual([known(payer), known(idle)], [true, false]);
+  assert.equal(billing.freeKeyUsage("paying-key"), 0);
+  releaseIdleFreeKeys(db, Date.now() + 70 * DAY);
+  assert.equal(known(payer), false, "two months later it is idle too");
 });

@@ -27,9 +27,14 @@ import {
   disableMissingBootstrapKeys,
   getFreeKeyGrant,
   countFreeKeyGrants,
+  countNetworkGrants,
+  fingerprintOf,
+  markPaidCall,
+  releaseIdleFreeKeys,
   recordFreeKeyGrant,
   type KeyRow,
 } from "./db.js";
+import type { KeyDataCounts } from "./keyData.js";
 import { tierFor, FREE_KEY_STEP, TIERS, PRICING_URL, PRO_TERM_DAYS, type TierName } from "./tiers.js";
 import { buildPaymentRequired, verifyPayment, type SettlementResponse } from "./x402.js";
 import { ipBucket } from "../core/clientIp.js";
@@ -85,6 +90,9 @@ const MAX_TRIAL_CALLS_TOTAL = 5_000;
 
 /** Ceiling on distinct self-serve fingerprints, so the grants table is bounded. */
 const MAX_SELF_SERVE_KEYS = 5_000;
+
+/** Of them, how many one IPv6 /48 may hold: a site gets 65,536 /64s, each a requester of its own. */
+const MAX_KEYS_PER_NETWORK = 20;
 
 /** One re-issue per requester per hour, so a request loop cannot churn keys and rows. */
 const FREE_KEY_REISSUE_COOLDOWN_MS = 60 * 60_000;
@@ -150,36 +158,52 @@ export class BillingService {
    *
    * Abuse bounds: exactly one ACTIVE free key per fingerprint (re-issuing
    * revokes the old one and carries its monthly usage across, so re-requesting
-   * is not a quota reset), plus a global ceiling on distinct fingerprints so
-   * the table cannot be grown without limit.
+   * is not a quota reset), a cap per IPv6 network, plus a global ceiling on
+   * distinct fingerprints so the table cannot be grown without limit.
+   *
+   * `presentedKeyHash` is the valid key the request itself carried, if any: only
+   * the key being replaced hands its alerts and delivery settings to the new one.
    */
   issueFreeKey(
     fingerprint: string,
     now = Date.now(),
-  ): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean } {
-    const prior = getFreeKeyGrant(this.db, fingerprint);
-    if (prior && now - prior.grantedAt < FREE_KEY_REISSUE_COOLDOWN_MS) {
-      const minutes = Math.ceil((prior.grantedAt + FREE_KEY_REISSUE_COOLDOWN_MS - now) / 60_000);
-      throw new ToolError(
-        "free_key_cooldown",
-        `A free key was issued to you less than an hour ago. Use that key, or retry in ${minutes} min.`,
-      );
-    }
-    if (!prior && countFreeKeyGrants(this.db) >= MAX_SELF_SERVE_KEYS) {
-      throw new Error(
-        `Self-serve free keys are exhausted (${MAX_SELF_SERVE_KEYS} issued). Contact the operator for a key.`,
-      );
-    }
-    const rawKey = `hs_free_${randomBytes(24).toString("base64url")}`;
-    const keyHash = this.hash(rawKey);
-    upsertKey(this.db, keyHash, "free", "self-serve");
-    recordFreeKeyGrant(this.db, fingerprint, keyHash, now);
-    log.info("self-serve free key issued", { reissued: Boolean(prior), grants: (prior?.grants ?? 0) + 1 });
-    return {
-      rawKey,
-      monthlyPremiumCalls: TIERS.free.monthlyPremiumCalls ?? 0,
-      reissued: Boolean(prior),
-    };
+    opts: { presentedKeyHash?: string; network?: string } = {},
+  ): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean; carriedOver: KeyDataCounts | null } {
+    // One transaction: a failed move must not leave a new key behind or the old one gone.
+    const issue = this.db.transaction(() => {
+      const prior = getFreeKeyGrant(this.db, fingerprint);
+      if (prior && now - prior.grantedAt < FREE_KEY_REISSUE_COOLDOWN_MS) {
+        const minutes = Math.ceil((prior.grantedAt + FREE_KEY_REISSUE_COOLDOWN_MS - now) / 60_000);
+        throw new ToolError(
+          "free_key_cooldown",
+          `A free key was issued to you less than an hour ago. Use that key, or retry in ${minutes} min.`,
+        );
+      }
+      if (!prior && opts.network && countNetworkGrants(this.db, opts.network) >= MAX_KEYS_PER_NETWORK) {
+        throw new ToolError(
+          "free_key_network_limit",
+          `Your network (IPv6 /48) already holds ${MAX_KEYS_PER_NETWORK} free keys, the most one network can have. ` +
+            `Use one of those keys, or get Pro: ${PRICING_URL}`,
+        );
+      }
+      if (!prior && countFreeKeyGrants(this.db) >= MAX_SELF_SERVE_KEYS) {
+        const released = releaseIdleFreeKeys(this.db, now);
+        log.info("idle free keys released at the ceiling", { released });
+        if (released === 0) {
+          throw new ToolError(
+            "free_keys_exhausted",
+            `Self-serve free keys are exhausted (${MAX_SELF_SERVE_KEYS} issued). Contact the operator for a key.`,
+          );
+        }
+      }
+      const rawKey = `hs_free_${randomBytes(24).toString("base64url")}`;
+      const keyHash = this.hash(rawKey);
+      upsertKey(this.db, keyHash, "free", "self-serve");
+      const { replaced, carriedOver } = recordFreeKeyGrant(this.db, fingerprint, keyHash, now, opts);
+      log.info("self-serve free key issued", { reissued: replaced, grants: (prior?.grants ?? 0) + 1, carriedOver });
+      return { rawKey, monthlyPremiumCalls: TIERS.free.monthlyPremiumCalls ?? 0, reissued: replaced, carriedOver };
+    });
+    return issue.immediate();
   }
 
   /** Premium calls already used this period by the key behind `fingerprint`. */
@@ -220,7 +244,15 @@ export class BillingService {
       // trial instead would hide from the payer that it was refused.
       if (payment !== undefined && this.x402Ready) {
         const paid = await this.paymentCharge(payment, toolName);
-        if ("refund" in paid) return paid;
+        if ("refund" in paid) {
+          try {
+            markPaidCall(this.db, this.subjectFor(auth));
+          } catch (err) {
+            paid.refund(); // not settled yet, so nothing is taken for a call that ends here
+            throw err;
+          }
+          return paid;
+        }
         const step = auth.apiKey ? "pay again, or retry without a payment to use your key" : FREE_KEY_STEP;
         throw this.refusal(toolName, `the payment was not accepted (${paid.reason}).`, step, paid.reason);
       }
@@ -230,7 +262,15 @@ export class BillingService {
       const problem = this.keyProblem(auth.apiKey, keyRow, period);
       if (keyRow && !problem) {
         incrementUsage(this.db, keyRow.keyHash, period, toolName);
-        return { refund: () => decrementUsage(this.db, keyRow.keyHash, period, toolName) };
+        const fingerprint = fingerprintOf(this.db, keyRow.keyHash);
+        return {
+          refund: () => {
+            // A key replaced during the call took its count along to the new one.
+            const moved = fingerprint !== undefined && !getKey(this.db, keyRow.keyHash);
+            const holder = moved ? getFreeKeyGrant(this.db, fingerprint)?.keyHash : undefined;
+            decrementUsage(this.db, holder ?? keyRow.keyHash, period, toolName);
+          },
+        };
       }
 
       const mayTry = Boolean(opts.trialEligible && auth.clientIp && this.trialCalls > 0);

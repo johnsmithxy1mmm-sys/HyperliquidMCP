@@ -26,11 +26,15 @@ import { TelegramBot } from "./telegram/bot.js";
 import { TelegramStore } from "./telegram/store.js";
 import { WebhookSender, WebhookStore } from "./webhook/webhooks.js";
 import { getDb } from "./billing/db.js";
+import { disableOrphanAlerts } from "./billing/keyData.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const core = new Core(config);
   const billing = new BillingService(config);
+  // After billing, which puts the keys from the settings into the database.
+  const orphans = disableOrphanAlerts(getDb(config.dbPath));
+  if (orphans > 0) log.warn("alerts of keys that no longer exist switched off", { orphans });
 
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
   // Keeps the pool of whale candidates current without manual curation (no-op unless
@@ -50,7 +54,8 @@ async function main(): Promise<void> {
 
   // Standing-alert engine: evaluates alerts server-side and builds the track record.
   const engine = new AlertEngine(core.hl, core.store, core.signer, cohortCtx, (subject, message, payload) => {
-    if (telegram) void telegram.notify(subject, message);
+    // Caught here: a rejection nobody handles would end the process.
+    telegram?.notify(subject, message).catch((err: unknown) => log.warn("telegram notify failed", { err: String(err) }));
     void webhooks.notify(subject, payload);
   });
 

@@ -36,8 +36,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
     }
   }
 
-  nearest(ns: string, key: string, targetAgeMs: number, toleranceMs: number): Snapshot | undefined {
-    const now = Date.now();
+  nearest(ns: string, key: string, targetAgeMs: number, toleranceMs: number, now = Date.now()): Snapshot | undefined {
     const target = now - targetAgeMs;
     const row = this.db
       .prepare(
