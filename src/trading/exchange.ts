@@ -171,6 +171,7 @@ function fillOf(raw: unknown, order: OrderWire): Fill {
 }
 
 export class TradingService {
+  private queue: Promise<unknown> = Promise.resolve();
   /** Last nonce issued — keeps nonces strictly increasing even within one ms. */
   private lastNonce = 0;
 
@@ -179,6 +180,16 @@ export class TradingService {
     private readonly hl: HyperliquidClient,
     private readonly statusDelaysMs: readonly number[] = STATUS_DELAYS_MS,
   ) {}
+
+  /**
+   * Runs one read-then-trade at a time: two at once would both size their orders from the same positions.
+   * shortcut: within this process only; two servers trading one account can still collide.
+   */
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
 
   private builder(): { b: string; f: number } | null {
     const addr = this.config.builder.address;

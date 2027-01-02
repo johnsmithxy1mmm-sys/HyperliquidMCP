@@ -13,6 +13,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { TradingService, OrderParams } from "../trading/exchange.js";
 import type { ChildOrder } from "./plan.js";
+import { CopyLedger } from "./copyLedger.js";
 import { log } from "../logger.js";
 
 export type PlanStatus = "planned" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -54,6 +55,8 @@ function isAlive(pid: number): boolean {
 const MAX_CONSECUTIVE_CHILD_ERRORS = 3;
 
 export class ExecutionRunner {
+  /** Positions hl_copy_wallet opened. */
+  readonly copied: CopyLedger;
   private readonly plans = new Map<string, ExecutionPlan>();
   private readonly timers = new Map<string, NodeJS.Timeout[]>();
   private readonly consecutiveErrors = new Map<string, number>();
@@ -62,6 +65,7 @@ export class ExecutionRunner {
     private readonly trading: TradingService,
     private readonly db?: Database.Database,
   ) {
+    this.copied = new CopyLedger(db);
     if (!db) return;
     db.exec(`
       CREATE TABLE IF NOT EXISTS execution_plans (

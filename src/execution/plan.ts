@@ -3,6 +3,8 @@
  * No I/O — fully unit-testable. The runner drives these over TradingService.
  */
 
+import { round, wholeLots } from "../core/format.js";
+
 export interface ChildOrder {
   index: number;
   size: number;
@@ -79,6 +81,9 @@ export interface MirrorOrder {
   scaledNotionalUsd: number;
   /** Notional actually being traded now. Risk checks bound THIS. */
   deltaNotionalUsd: number;
+  /** Signed position before and after this leg. */
+  currentSzi: number;
+  desiredSzi: number;
 }
 
 /**
@@ -92,7 +97,11 @@ export interface MirrorOrder {
  * and emitting the full mirror each time compounds exposure without limit:
  * three sync calls would leave you at 3x the intended position with nothing
  * ever offsetting it. Passing your current positions makes the operation
- * idempotent: once in sync, a repeat call emits nothing.
+ * idempotent: once in sync, a repeat call emits nothing. For the same reason
+ * the desired size is cut to whole lots (the coin's `szDecimals`): an order the
+ * exchange would round leaves a remainder that every repeat trades again.
+ *
+ * A source without positions needs no equity: everything copied is unwound.
  */
 export function planMirror(
   targetPositions: MirrorPositionInput[],
@@ -100,9 +109,11 @@ export function planMirror(
   targetEquityUsd: number,
   scale = 1,
   myCurrentPositions: MirrorPositionInput[] = [],
+  szDecimals: (coin: string) => number = () => 8,
 ): MirrorOrder[] {
-  if (!(myEquityUsd > 0) || !(targetEquityUsd > 0)) return [];
-  const factor = (myEquityUsd * scale) / targetEquityUsd;
+  const unwind = targetPositions.length === 0;
+  if (!unwind && (!(myEquityUsd > 0) || !(targetEquityUsd > 0))) return [];
+  const factor = unwind ? 0 : (myEquityUsd * scale) / targetEquityUsd;
 
   const currentByCoin = new Map<string, MirrorPositionInput>();
   for (const p of myCurrentPositions) currentByCoin.set(p.coin, p);
@@ -120,7 +131,9 @@ export function planMirror(
     const markPx = (tgt?.markPx ?? 0) > 0 ? (tgt as MirrorPositionInput).markPx : (cur?.markPx ?? 0);
     if (!(markPx > 0)) continue;
 
-    const desiredSzi = round((tgt?.szi ?? 0) * factor, 8);
+    const wanted = (tgt?.szi ?? 0) * factor;
+    const lots = wholeLots(Math.abs(wanted), szDecimals(coin));
+    const desiredSzi = lots === 0 ? 0 : (Math.sign(wanted) * lots) / 10 ** szDecimals(coin);
     const currentSzi = cur?.szi ?? 0;
     const deltaSzi = round(desiredSzi - currentSzi, 8);
     const size = Math.abs(deltaSzi);
@@ -141,12 +154,9 @@ export function planMirror(
       targetNotionalUsd: round(Math.abs(tgt?.szi ?? 0) * markPx, 2),
       scaledNotionalUsd: round(Math.abs(desiredSzi) * markPx, 2),
       deltaNotionalUsd: round(size * markPx, 2),
+      currentSzi,
+      desiredSzi,
     });
   }
   return out;
-}
-
-function round(x: number, dp: number): number {
-  const f = 10 ** dp;
-  return Math.round(x * f) / f;
 }

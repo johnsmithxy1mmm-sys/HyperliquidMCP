@@ -1,10 +1,14 @@
 import { z } from "zod";
 import type { ToolDef, ToolContext } from "../registry.js";
 import { ToolError } from "../../core/errors.js";
-import { resolveMarket, dexOf } from "../../hl/markets.js";
-import { normalizeAccount } from "../../hl/account.js";
+import { resolveMarket, getMarketRows, dexOf, type MarketRow } from "../../hl/markets.js";
+import { accountEquityFor, type AccountEquity } from "../../hl/unifiedAccount.js";
+import type { NormalizedPosition } from "../../hl/account.js";
 import { assertAddress, round } from "../../core/format.js";
-import { planTwap, planMirror, type MirrorPositionInput } from "../../execution/plan.js";
+import { planTwap, planMirror, type MirrorOrder } from "../../execution/plan.js";
+import { MIN_ORDER_USD, type TradingService } from "../../trading/exchange.js";
+import type { CopyLedger } from "../../execution/copyLedger.js";
+import { log } from "../../logger.js";
 
 const EXEC_DISCLAIMER =
   "⚠️ Executes REAL child orders on your agent wallet when confirm=true & dryRun=false (builder code attached). " +
@@ -109,6 +113,243 @@ export const twapOrder: ToolDef = {
   },
 };
 
+type SkipReason = "not_opened_by_copying" | "delisted" | "below_minimum";
+
+const SKIP_TEXT: Record<SkipReason, string> = {
+  not_opened_by_copying: "not opened by copying, or changed by hand since",
+  delisted: "delisted",
+  below_minimum: `under the exchange's $${MIN_ORDER_USD} minimum or one lot`,
+};
+
+interface CopyPlan {
+  orders: MirrorOrder[];
+  skipped: Array<{ coin: string; reason: SkipReason }>;
+}
+
+const openPositions = (e: AccountEquity | null): NormalizedPosition[] => (e?.account.positions ?? []).filter((p) => p.szi !== 0);
+
+/** The legs that bring copying's own positions in line with the source, those that shrink exposure first. */
+function planCopy(args: {
+  source: AccountEquity;
+  mine: AccountEquity | null;
+  myEquity: number;
+  scale: number;
+  markets: Map<string, MarketRow>;
+  isCopied: (p: NormalizedPosition) => boolean;
+}): CopyPlan {
+  const { markets, scale } = args;
+  const wanted = openPositions(args.source);
+  const held = openPositions(args.mine);
+  const skipped = new Map<string, SkipReason>();
+  for (const p of held) if (!args.isCopied(p)) skipped.set(p.coin, "not_opened_by_copying");
+  for (const p of [...wanted, ...held]) {
+    if (!skipped.has(p.coin) && markets.get(p.coin)?.isDelisted !== false) skipped.set(p.coin, "delisted");
+  }
+
+  const input = (positions: NormalizedPosition[]) =>
+    positions
+      .filter((p) => !skipped.has(p.coin))
+      .map((p) => ({ coin: p.coin, szi: p.szi, markPx: (markets.get(p.coin) as MarketRow).markPx }));
+  const mine = input(held);
+  const orders = planMirror(input(wanted), args.myEquity, args.source.equity, scale, mine, (coin) => (markets.get(coin) as MarketRow).szDecimals)
+    // The exchange takes an order below its minimum only to close a position whole.
+    .filter((o) => o.desiredSzi === 0 || o.size * (markets.get(o.coin) as MarketRow).markPx >= MIN_ORDER_USD)
+    .sort((a, b) => exposureChange(a) - exposureChange(b));
+  // A held coin that is off by less than an order can be is as close as it gets; one never opened is a gap.
+  for (const p of wanted) {
+    const planned = orders.some((o) => o.coin === p.coin) || mine.some((m) => m.coin === p.coin);
+    if (scale > 0 && !planned && !skipped.has(p.coin)) skipped.set(p.coin, "below_minimum");
+  }
+  return { orders, skipped: [...skipped].map(([coin, reason]) => ({ coin, reason })) };
+}
+
+/** USD a leg adds to the account's gross exposure; negative when it shrinks it. */
+function exposureChange(o: MirrorOrder): number {
+  return o.size === 0 ? 0 : ((Math.abs(o.desiredSzi) - Math.abs(o.currentSzi)) * o.deltaNotionalUsd) / o.size;
+}
+
+/** Sends the legs one by one; `room` is how much exposure they may add on the way, counting what earlier legs freed. */
+async function submitCopy(
+  trading: TradingService,
+  copied: CopyLedger,
+  ledgerKey: string,
+  orders: MirrorOrder[],
+  room: number,
+): Promise<Array<Record<string, unknown>>> {
+  const results: Array<Record<string, unknown>> = [];
+  const remember = (coin: string, szi: number): void => {
+    // The order has been answered by now: a failed write must not turn it into an error.
+    try {
+      copied.set(ledgerKey, coin, szi);
+    } catch (err) {
+      log.warn("copied position not recorded", { coin, err: String(err) });
+    }
+  };
+  let left = room;
+  for (const o of orders) {
+    const leg = { coin: o.coin, side: o.isBuy ? "buy" : "sell", size: o.size };
+    const change = exposureChange(o);
+    if (change > 0 && change > left + 0.01) {
+      results.push({ ...leg, mode: "skipped", reason: "An earlier leg that had to shrink exposure first did not fill, so this one would exceed maxLeverage." });
+      continue;
+    }
+    // One failed leg must not abort the batch: earlier legs are already on
+    // the exchange, so every leg's outcome has to be reported.
+    try {
+      // Before sending: if the answer is lost, the position is still known as copying's.
+      copied.set(ledgerKey, o.coin, o.currentSzi, o.desiredSzi);
+      const res = await trading.placeOrder(
+        { coin: o.coin, isBuy: o.isBuy, sz: o.size, reduceOnly: o.reduceOnly, tif: "Ioc" },
+        { confirm: true, dryRun: false },
+      );
+      if (res.mode !== "submitted") {
+        remember(o.coin, o.currentSzi);
+        results.push({ ...leg, mode: res.mode, reason: res.reason });
+        continue;
+      }
+      const filledSz = res.fill?.filledSz ?? null;
+      if (filledSz === null) {
+        left -= Math.max(0, change);
+      } else {
+        const now = round(o.currentSzi + (o.isBuy ? filledSz : -filledSz), 8);
+        remember(o.coin, now);
+        left -= exposureChange({ ...o, desiredSzi: now });
+      }
+      results.push({ ...leg, filledSz, mode: filledSz !== null && filledSz < o.size ? "partial" : "submitted" });
+    } catch (err) {
+      const unknown = err instanceof ToolError && err.code === "submission_unknown";
+      if (unknown) left -= Math.max(0, change);
+      else remember(o.coin, o.currentSzi);
+      results.push({ ...leg, mode: unknown ? "unknown" : "error", reason: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return results;
+}
+
+async function copyOnce(
+  args: { targetAddress: string; myEquityUsd?: number; scale: number; maxLeverage: number; live: boolean },
+  ctx: ToolContext,
+): Promise<{ summary: string; data: Record<string, unknown> }> {
+  const { execution, trading } = requireExecution(ctx);
+  const { live, maxLeverage } = args;
+  // The account the orders execute on (HL_ACCOUNT_ADDRESS for an API wallet):
+  // the agent address itself holds nothing and reads as zero equity.
+  const account = trading.tradingAccount()?.toLowerCase();
+  // Submitting without knowing what we already hold would mirror the full
+  // position again on every call. Refuse instead of guessing.
+  if (live && !account) {
+    throw new ToolError(
+      "positions_unknown",
+      "Cannot submit a copy without reading your current positions (needs HL_AGENT_PRIVATE_KEY). " +
+        "Without them the mirror cannot be expressed as a delta and repeated calls would compound exposure.",
+    );
+  }
+  if (account) ctx.hl.forgetAccount(account);
+  const [source, mine, rows] = await Promise.all([
+    accountEquityFor(ctx.hl, args.targetAddress),
+    account ? accountEquityFor(ctx.hl, account) : null,
+    getMarketRows(ctx.hl),
+  ]);
+
+  const myEquity = args.myEquityUsd ?? mine?.equity;
+  if (myEquity === undefined) {
+    throw new ToolError("no_equity", "Provide myEquityUsd, or set HL_AGENT_PRIVATE_KEY to infer your equity.");
+  }
+  if (live && mine && myEquity > Math.max(mine.equity, round(mine.equity, 2))) {
+    // Sizing from a claimed equity larger than the real one turns a typo into
+    // a massively over-leveraged order that the exchange will happily accept.
+    throw new ToolError(
+      "equity_overstated",
+      `myEquityUsd ($${myEquity.toLocaleString()}) exceeds the agent wallet's real equity ` +
+        `($${round(mine.equity, 2).toLocaleString()}). Refusing to size orders from an equity you do not have.`,
+      { claimed: myEquity, actual: round(mine.equity, 2) },
+    );
+  }
+  // A source without positions is followed out whatever the equity; one with positions needs both to scale by.
+  if (openPositions(source).length > 0) {
+    if (!(source.equity > 0)) {
+      throw new ToolError("target_no_equity", "The target holds positions on no equity, so there is nothing to scale them by. Nothing was sent.");
+    }
+    if (!(myEquity > 0)) throw new ToolError("no_equity", "Your account has no equity to scale the target's positions to. Nothing was sent.");
+  }
+
+  const ledgerKey = `${ctx.config.network}:${account}`;
+  const isCopied = (p: NormalizedPosition): boolean => execution.copied.owns(ledgerKey, p.coin, p.szi);
+  if (live) {
+    // What was closed or reduced by hand is not copying's to grow back into.
+    const held = new Map(openPositions(mine).map((p) => [p.coin, p]));
+    for (const coin of execution.copied.coins(ledgerKey)) {
+      const p = held.get(coin);
+      if (!p) execution.copied.set(ledgerKey, coin, 0);
+      else if (isCopied(p)) execution.copied.set(ledgerKey, coin, p.szi);
+    }
+  }
+  const { orders, skipped } = planCopy({
+    source, mine, myEquity, scale: args.scale, markets: new Map(rows.map((m) => [m.coin, m])), isCopied,
+  });
+
+  // Checked before anything is signed: what the account holds afterwards, the
+  // owner's own positions included. A copy that only shrinks it always passes.
+  // Collateral in spot backs the positions of every dex, so those count too.
+  const whole = mine && account && mine.mode !== "standard" ? await accountEquityFor(ctx.hl, account, "all") : mine;
+  const exposure = openPositions(whole).reduce((a, p) => a + Math.abs(p.positionValueUsd), 0);
+  const added = orders.reduce((a, o) => a + exposureChange(o), 0);
+  const capUsd = Math.max(myEquity, whole?.equity ?? 0) * maxLeverage;
+  if (added > 0 && exposure + added > capUsd) {
+    throw new ToolError(
+      "risk_limit_exceeded",
+      `After this copy the account would hold $${Math.round(exposure + added).toLocaleString()} of positions, your own included, above the ` +
+        `$${Math.round(capUsd).toLocaleString()} cap (equity x maxLeverage ${maxLeverage}). Lower scale, or raise maxLeverage deliberately.`,
+      { exposureUsd: round(exposure, 2), exposureAfterUsd: round(exposure + added, 2), capUsd: round(capUsd, 2), maxLeverage },
+    );
+  }
+
+  const who = `${args.targetAddress.slice(0, 10)}…`;
+  const deltaNotional = orders.reduce((a, o) => a + o.deltaNotionalUsd, 0);
+  const alreadyInSync = orders.length === 0 && skipped.length === 0;
+  const left = skipped.length > 0 ? ` Left alone: ${skipped.map((s) => `${s.coin} (${SKIP_TEXT[s.reason]})`).join(", ")}.` : "";
+  const data = {
+    targetEquityUsd: round(source.equity, 2),
+    myEquityUsd: round(myEquity, 2),
+    alreadyInSync,
+    deltaNotionalUsd: round(deltaNotional, 2),
+    orders,
+    skipped,
+  };
+  if (orders.length === 0) {
+    const state = alreadyInSync ? `already in sync with ${who}` : `nothing to trade to follow ${who}`;
+    return {
+      summary: `${live ? "Copy" : "Dry-run copy"}: ${state}; no orders needed.${left}`,
+      data: { ...data, mode: live ? "noop" : "dry_run", ...(live ? { results: [] } : {}) },
+    };
+  }
+  const traded = `$${Math.round(deltaNotional).toLocaleString()}`;
+  if (!live) {
+    return {
+      summary:
+        `Dry-run copy: ${orders.length} delta order(s), ${traded} traded, to match ${who} scaled to ` +
+        `$${Math.round(myEquity).toLocaleString()}. Set confirm=true & dryRun=false to submit.${left}`,
+      data: { ...data, mode: "dry_run" },
+    };
+  }
+  const gate = trading.canSubmit(false);
+  if (!gate.ok) {
+    return { summary: `Nothing was sent: ${gate.reason}.${left}`, data: { ...data, mode: "blocked", reason: gate.reason } };
+  }
+
+  const results = await submitCopy(trading, execution.copied, ledgerKey, orders, Math.max(capUsd - exposure, added));
+  const count = (mode: string): number => results.filter((r) => r.mode === mode).length;
+  const rest = [["partial", "filled in part"], ["unknown", "not confirmed: check positions before repeating"], ["error", "refused"], ["skipped", "not sent"]]
+    .filter(([mode]) => count(mode) > 0)
+    .map(([mode, text]) => `, ${count(mode)} ${text}`)
+    .join("");
+  const sent = count("submitted") + count("partial") + count("unknown") > 0;
+  return {
+    summary: `Copy ${sent ? "submitted" : "failed"}: ${count("submitted")}/${orders.length} delta orders done${rest} (${traded} planned).${left}`,
+    data: { ...data, mode: sent ? "submitted" : "failed", results },
+  };
+}
+
 export const copyWallet: ToolDef = {
   name: "hl_copy_wallet",
   tier: "trading",
@@ -116,9 +357,12 @@ export const copyWallet: ToolDef = {
   description:
     "Bring your perp positioning into line with a target wallet's, scaled to your equity, using the builder code. " +
     "Orders are DELTAS against what you already hold, so calling this repeatedly keeps you in sync instead of " +
-    "compounding the position — once matched, a repeat call submits nothing. Coins the target has exited are " +
-    "unwound. A pre-trade cap (maxLeverage, default 3x equity) bounds the notional before anything is signed. " +
-    "Dry-run returns the plan; live submits it. " +
+    "compounding the position: once matched, a repeat call submits nothing. Copied coins the target has exited are " +
+    "unwound. Only positions this tool opened are touched: a coin you opened or added to yourself is left alone and " +
+    "listed in `skipped`. Copy one wallet at a time: copying another unwinds the first one's coins. " +
+    "maxLeverage (default 3x equity) bounds everything the account holds afterwards, before anything is signed. " +
+    "Each leg also meets HL_MAX_ORDER_NOTIONAL_USD. A leg reported `unknown` may have filled: look at the account, " +
+    "or call again, which reads it anew. Dry-run returns the plan; live submits it. " +
     EXEC_DISCLAIMER,
   inputSchema: {
     targetAddress: z.string().describe("Wallet to copy (0x)."),
@@ -136,157 +380,38 @@ export const copyWallet: ToolDef = {
       .min(0.1)
       .max(20)
       .default(3)
-      .describe("Pre-trade risk cap: total notional traded may not exceed equity x this."),
+      .describe("Risk cap: after the copy, all positions of the account, your own included, may not exceed its equity x this."),
     confirm: z.boolean().default(false),
     dryRun: z.boolean().default(true),
   },
   outputSchema: {
     mode: z.string(),
+    reason: z.string().optional(),
     targetEquityUsd: z.number(),
     myEquityUsd: z.number(),
     alreadyInSync: z.boolean(),
     deltaNotionalUsd: z.number(),
     orders: z.array(z.record(z.string(), z.any())),
+    skipped: z.array(z.object({ coin: z.string(), reason: z.string() })),
     results: z.array(z.record(z.string(), z.any())).optional(),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run: async (args, ctx) => {
     const { trading } = requireExecution(ctx);
     const targetAddress = assertAddress(String(args.targetAddress));
-    const target = await ctx.hl.clearinghouseState(targetAddress);
-    const targetAcct = normalizeAccount(target);
-
     const live = args.confirm === true && args.dryRun !== true;
-
-    // My own account: needed BOTH for equity and for the positions I already
-    // hold. Without the latter every call re-mirrors the full position.
-    // Read the account the orders execute on (HL_ACCOUNT_ADDRESS for an API
-    // wallet): the agent address itself holds nothing and reads as zero equity.
-    let myAccount = null as ReturnType<typeof normalizeAccount> | null;
-    const account = trading.tradingAccount();
-    if (account) myAccount = normalizeAccount(await ctx.hl.clearinghouseState(account));
-
-    // Submitting without knowing what we already hold would silently fall back
-    // to mirroring the full position — the exact compounding this tool must not
-    // do. Refuse instead of guessing.
-    if (live && !myAccount) {
-      throw new ToolError(
-        "positions_unknown",
-        "Cannot submit a copy without reading your current positions (needs HL_AGENT_PRIVATE_KEY). " +
-          "Without them the mirror cannot be expressed as a delta and repeated calls would compound exposure.",
-      );
-    }
-
-    let myEquity = args.myEquityUsd as number | undefined;
-    if (myEquity === undefined) {
-      if (!myAccount) {
-        throw new ToolError("no_equity", "Provide myEquityUsd, or set HL_AGENT_PRIVATE_KEY to infer your equity.");
-      }
-      myEquity = myAccount.accountValue;
-    } else if (live && myAccount && myEquity > myAccount.accountValue) {
-      // Sizing from a claimed equity larger than the real one turns a typo into
-      // a massively over-leveraged order that the exchange will happily accept.
-      throw new ToolError(
-        "equity_overstated",
-        `myEquityUsd ($${myEquity.toLocaleString()}) exceeds the agent wallet's real equity ` +
-          `($${myAccount.accountValue.toLocaleString()}). Refusing to size orders from an equity you do not have.`,
-        { claimed: myEquity, actual: myAccount.accountValue },
-      );
-    }
-
-    const positions: MirrorPositionInput[] = targetAcct.positions
-      .filter((p) => p.szi !== 0)
-      .map((p) => ({ coin: p.coin, szi: p.szi, markPx: p.szi !== 0 ? Math.abs(p.positionValueUsd / p.szi) : 0 }));
-    // What I already hold — makes the mirror a delta, so repeating the call is
-    // a no-op instead of doubling the position.
-    const mine: MirrorPositionInput[] = (myAccount?.positions ?? [])
-      .filter((p) => p.szi !== 0)
-      .map((p) => ({ coin: p.coin, szi: p.szi, markPx: p.szi !== 0 ? Math.abs(p.positionValueUsd / p.szi) : 0 }));
-
-    const orders = planMirror(positions, myEquity, targetAcct.accountValue, args.scale as number, mine);
-    const deltaNotional = orders.reduce((a, o) => a + o.deltaNotionalUsd, 0);
-    const alreadyInSync = orders.length === 0;
-
-    if (!live) {
-      return {
-        summary: alreadyInSync
-          ? `Dry-run copy: already in sync with ${targetAddress.slice(0, 10)}… — no orders needed.`
-          : `Dry-run copy: ${orders.length} delta order(s), $${Math.round(deltaNotional).toLocaleString()} traded, ` +
-            `to match ${targetAddress.slice(0, 10)}… scaled to $${Math.round(myEquity).toLocaleString()}. ` +
-            `Set confirm=true & dryRun=false to submit.`,
-        data: {
-          mode: "dry_run",
-          targetEquityUsd: targetAcct.accountValue,
-          myEquityUsd: myEquity,
-          alreadyInSync,
-          deltaNotionalUsd: round(deltaNotional, 2),
-          orders,
+    const copy = () =>
+      copyOnce(
+        {
+          targetAddress,
+          myEquityUsd: args.myEquityUsd as number | undefined,
+          scale: (args.scale as number | undefined) ?? 1,
+          maxLeverage: (args.maxLeverage as number | undefined) ?? 3,
+          live,
         },
-      };
-    }
-
-    if (alreadyInSync) {
-      return {
-        summary: `Already in sync with ${targetAddress.slice(0, 10)}… — nothing submitted.`,
-        data: {
-          mode: "noop",
-          targetEquityUsd: targetAcct.accountValue,
-          myEquityUsd: myEquity,
-          alreadyInSync: true,
-          deltaNotionalUsd: 0,
-          orders: [],
-          results: [],
-        },
-      };
-    }
-
-    // Pre-trade risk check: bound the notional BEFORE anything is signed.
-    // Checking after submission would be reporting, not a limit.
-    const maxLeverage = (args.maxLeverage as number) ?? 3;
-    const cap = myEquity * maxLeverage;
-    if (deltaNotional > cap) {
-      throw new ToolError(
-        "risk_limit_exceeded",
-        `This mirror would trade $${Math.round(deltaNotional).toLocaleString()} of notional, above the ` +
-          `$${Math.round(cap).toLocaleString()} cap (equity $${Math.round(myEquity).toLocaleString()} x maxLeverage ${maxLeverage}). ` +
-          `Lower scale, or raise maxLeverage deliberately.`,
-        { deltaNotionalUsd: round(deltaNotional, 2), capUsd: round(cap, 2), maxLeverage },
+        ctx,
       );
-    }
-
-    const results: Array<Record<string, unknown>> = [];
-    for (const o of orders) {
-      // One failed leg must not abort the batch: earlier legs are already on
-      // the exchange, so every leg's outcome has to be reported.
-      try {
-        const res = await trading.placeOrder(
-          { coin: o.coin, isBuy: o.isBuy, sz: o.size, reduceOnly: o.reduceOnly, tif: "Ioc" },
-          { confirm: true, dryRun: false },
-        );
-        results.push({ coin: o.coin, side: o.isBuy ? "buy" : "sell", size: o.size, mode: res.mode, reason: res.reason });
-      } catch (err) {
-        results.push({
-          coin: o.coin,
-          side: o.isBuy ? "buy" : "sell",
-          size: o.size,
-          mode: "error",
-          reason: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-    return {
-      summary: `Copy submitted: ${results.filter((r) => r.mode === "submitted").length}/${orders.length} delta orders ` +
-        `($${Math.round(deltaNotional).toLocaleString()} notional).`,
-      data: {
-        mode: "submitted",
-        targetEquityUsd: targetAcct.accountValue,
-        myEquityUsd: myEquity,
-        alreadyInSync: false,
-        deltaNotionalUsd: round(deltaNotional, 2),
-        orders,
-        results,
-      },
-    };
+    return live ? trading.exclusive(copy) : copy();
   },
 };
 

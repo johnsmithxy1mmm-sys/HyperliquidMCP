@@ -2046,7 +2046,7 @@ test("closePosition accepts the master account's address when submitting", async
 
 test("hl_copy_wallet sizes from the master account's equity, not the empty agent wallet", async () => {
   const { hl, config, trading, target } = apiWalletSetup();
-  const ctx = { hl, config, trading, execution: {}, mode: "stdio" } as unknown as ToolContext;
+  const ctx = { hl, config, trading, execution: new ExecutionRunner(trading), mode: "stdio" } as unknown as ToolContext;
 
   const { data } = await copyWallet.run({ targetAddress: target }, ctx);
 

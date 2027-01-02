@@ -57,6 +57,10 @@ export async function accountEquityFor(hl: AccountClient, address: string, dex?:
     accountMode(hl, address),
     Promise.all(dexs.map((d) => hl.clearinghouseState(address, d))),
   ]);
+  // Read as "no positions", such an answer would close or hide every position there is.
+  if (!states.every((s) => Array.isArray(s?.assetPositions))) {
+    throw new ToolError("upstream_unavailable", "Hyperliquid's answer has no list of positions, so this account's positions are unknown. Try again.");
+  }
   const state = states.length > 1 ? mergeStates(states) : states[0];
   const account = normalizeAccount(state);
   const allDexes = dex === "all";
