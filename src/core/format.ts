@@ -15,6 +15,11 @@ export function round(x: number, dp = 6): number {
   return Math.round(x * f) / f;
 }
 
+/** Whole lots (10^-szDecimals) in a size, never rounded up. toPrecision heals 0.29 * 100 = 28.999999999999996. */
+export function wholeLots(sz: number, szDecimals: number): number {
+  return Math.floor(Number((sz * 10 ** szDecimals).toPrecision(15)));
+}
+
 const ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 
 export function assertAddress(address: string): string {

@@ -407,6 +407,7 @@ fly apps restart hypersmash
    $env:HL_NETWORK="testnet"
    $env:HL_ENABLE_TRADING="true"
    $env:HL_AGENT_PRIVATE_KEY="0x...тестнетный агент-ключ"
+   $env:HL_ACCOUNT_ADDRESS="0x...ваш основной адрес, для которого создан агент"
    $env:HL_BUILDER_ADDRESS="0xВашBuilder"
    node dist/server-stdio.js
    ```
@@ -414,7 +415,8 @@ fly apps restart hypersmash
    (по умолчанию) → посмотрите payload → затем `confirm:true, dryRun:false`;
 4. Проверьте: ордер виден в UI тестнета; отказы (мало маржи) приходят
    ошибкой `order_rejected`, а НЕ ложным «Submitted»;
-5. `hl_twap_order` с 3 слайсами по 2 минуты → `hl_execution_status`.
+5. `hl_twap_order` с 3 слайсами по 2 минуты → `hl_execution_status`
+   (Inspector не закрывайте: при отключении клиента план останавливается).
 
 **10.3** Только после чистого тестнета — публикуйте инструкцию клиентам
 (локальный конфиг с их агент-ключом + ваш builder-адрес,

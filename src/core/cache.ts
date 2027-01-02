@@ -95,7 +95,8 @@ export class TtlLruCache {
     const controller = new AbortController();
     const shared: SharedLoad = { lanes: new Set([lane]) };
     const promise = runInCall({ lane, signal: controller.signal, shared }, async () => loader()).then((value) => {
-      this.set(key, value, ttlMs);
+      // Dropped while it was loading: what it read may be out of date by now.
+      if (this.pending.get(key) === load) this.set(key, value, ttlMs);
       return value;
     });
     const load: Load = { promise, waiting: 0, controller, shared };
@@ -105,6 +106,13 @@ export class TtlLruCache {
     };
     promise.then(forget, forget);
     return load;
+  }
+
+  /** Forgets every value and load in progress whose key starts with `prefix`: the next read goes to the source. */
+  drop(prefix: string): void {
+    for (const map of [this.store, this.pending]) {
+      for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+    }
   }
 
   clear(): void {

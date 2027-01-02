@@ -139,6 +139,19 @@ export interface OpenOrder {
   isTrigger?: boolean;
 }
 
+/** What an address is: "user", "agent" (an API wallet, of `data.user`), "vault", "subAccount" (of `data.master`) or "missing". */
+export interface UserRole {
+  role?: string;
+  data?: { user?: string; master?: string };
+}
+
+/** orderStatus: `status` is "unknownOid" when the exchange has no such order. */
+export interface OrderStatus {
+  status: string;
+  /** `sz` is what is left of `origSz`; the inner status is "open", "filled", "canceled", "...Rejected" and the like. */
+  order?: { order: { oid: number; sz: string; origSz: string }; status: string };
+}
+
 export interface UserFill {
   coin: string;
   px: string;

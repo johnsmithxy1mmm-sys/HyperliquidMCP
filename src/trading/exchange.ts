@@ -7,11 +7,13 @@
 import type { Config } from "../config.js";
 import type { HyperliquidClient } from "../core/hlClient.js";
 import { resolveMarket, dexOf, type MarketRow } from "../hl/markets.js";
+import type { UserRole } from "../hl/types.js";
 import { postJson } from "../core/http.js";
 import { ToolError, UpstreamError } from "../core/errors.js";
-import { isAddress } from "../core/format.js";
+import { isAddress, num, round } from "../core/format.js";
 import { signL1Action, addressForKey, formatSize, formatPrice, feeRateToPercentString } from "./signing.js";
 import { log } from "../logger.js";
+import { randomBytes } from "node:crypto";
 
 export interface OrderParams {
   coin: string;
@@ -35,6 +37,18 @@ interface OrderWire {
   s: string;
   r: boolean;
   t: { limit: { tif: string } };
+  /** Client order id: the only way to find the order when the answer to it is lost. */
+  c: string;
+}
+
+/** What the exchange did with an order. */
+export interface Fill {
+  requestedSz: number;
+  /** Null when the exchange did not say. */
+  filledSz: number | null;
+  avgPx: number | null;
+  /** The order, or what is left of it, waits on the book. */
+  resting: boolean;
 }
 
 export interface ExecResult {
@@ -44,6 +58,8 @@ export interface ExecResult {
   builderAttached: { b: string; f: number } | null;
   agentAddress?: string;
   response?: unknown;
+  /** Submitted orders only. */
+  fill?: Fill;
   /** For a HIP-3 coin: the dex and asset id the order goes to. */
   hip3?: { dex: string; assetId: number; note: string };
 }
@@ -62,6 +78,58 @@ function withHip3MarginHint(err: unknown): unknown {
   );
 }
 
+const SLIPPAGE_BPS = 50;
+/** Hyperliquid's own minimum for an order that is not reduce-only. */
+export const MIN_ORDER_USD = 10;
+
+/** The price a market order is sent at: as far from the mid as the slippage allows. */
+export function marketOrderPx(market: MarketRow, isBuy: boolean, slippageBps = SLIPPAGE_BPS): number {
+  const slip = slippageBps / 10_000;
+  return (market.midPx ?? market.markPx) * (isBuy ? 1 + slip : 1 - slip);
+}
+
+/**
+ * What an order may be worth when it fills. A sell limit far below the market still
+ * fills at the market, so the mark counts when it is higher; a buy never pays above its price.
+ */
+export function orderNotionalUsd(market: MarketRow, isBuy: boolean, sz: number, px: number): number {
+  return sz * (isBuy ? px : Math.max(px, market.markPx));
+}
+
+/** The same for a market order, at the very price it is sent at. */
+export function marketOrderUsd(market: MarketRow, isBuy: boolean, sz: number): number {
+  return orderNotionalUsd(market, isBuy, sz, Number(formatPrice(marketOrderPx(market, isBuy), market.szDecimals, true)));
+}
+
+export function assertTradable(market: MarketRow): void {
+  if (market.isDelisted) {
+    throw new ToolError("market_delisted", `${market.coin} is delisted on Hyperliquid and no longer trades.`, { coin: market.coin });
+  }
+}
+
+/** Hints for a refusal the caller can do something about. */
+function withBuilderHint(err: unknown): unknown {
+  if (!(err instanceof ToolError) || !["order_rejected", "exchange_rejected"].includes(err.code) || !/builder/i.test(err.message)) return err;
+  return new ToolError(
+    err.code,
+    `${err.message} Every order fails until the builder fee is approved once from the main wallet: ` +
+      `see hl_approve_builder_fee_guide, or unset HL_BUILDER_ADDRESS.`,
+    err.details,
+  );
+}
+
+/** True when the exchange may have acted although no clear answer came. A 4xx (bad request, rate limit) is a clear no. */
+function mayHaveLanded(err: unknown): boolean {
+  if (!(err instanceof UpstreamError)) return false;
+  const status = err.details?.status;
+  return typeof status !== "number" || status >= 500 || status === 408;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Pauses before each look for an order whose answer was lost: it may take a moment to appear. */
+const STATUS_DELAYS_MS = [500, 1_500, 3_000];
+
 interface ExchangeApiResponse {
   status?: string;
   response?: { type?: string; data?: { statuses?: unknown[] } };
@@ -78,7 +146,10 @@ export function assertExchangeOk(raw: unknown): void {
     throw new UpstreamError("Empty or non-object response from the exchange endpoint.");
   }
   const r = raw as ExchangeApiResponse;
-  if (r.status !== "ok") {
+  if (r.status !== "ok" && r.status !== "err") {
+    throw new UpstreamError("The exchange answered without saying whether it accepted the action.");
+  }
+  if (r.status === "err") {
     throw new ToolError("exchange_rejected", `Hyperliquid rejected the action: ${JSON.stringify(raw).slice(0, 300)}`);
   }
   const statuses = r.response?.data?.statuses ?? [];
@@ -90,14 +161,41 @@ export function assertExchangeOk(raw: unknown): void {
   }
 }
 
+/** The fill in the exchange's answer to one order. */
+function fillOf(raw: unknown, order: OrderWire): Fill {
+  const status = (raw as ExchangeApiResponse).response?.data?.statuses?.[0] as
+    | { filled?: { totalSz?: string; avgPx?: string }; resting?: unknown }
+    | undefined;
+  const requestedSz = Number(order.s);
+  const filledSz = status?.filled?.totalSz === undefined ? null : num(status.filled.totalSz);
+  return {
+    requestedSz,
+    filledSz,
+    avgPx: status?.filled?.avgPx === undefined ? null : num(status.filled.avgPx),
+    resting: Boolean(status?.resting) || (filledSz !== null && filledSz < requestedSz && order.t.limit.tif === "Gtc"),
+  };
+}
+
 export class TradingService {
+  private queue: Promise<unknown> = Promise.resolve();
   /** Last nonce issued — keeps nonces strictly increasing even within one ms. */
   private lastNonce = 0;
 
   constructor(
     private readonly config: Config,
     private readonly hl: HyperliquidClient,
+    private readonly statusDelaysMs: readonly number[] = STATUS_DELAYS_MS,
   ) {}
+
+  /**
+   * Runs one read-then-trade at a time: two at once would both size their orders from the same positions.
+   * shortcut: within this process only; two servers trading one account can still collide.
+   */
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
 
   private builder(): { b: string; f: number } | null {
     const addr = this.config.builder.address;
@@ -131,10 +229,11 @@ export class TradingService {
     return { market, asset: 100_000 + dexIndex * 10_000 + market.index, dex };
   }
 
-  canSubmit(hip3: boolean): { ok: boolean; reason?: string } {
+  /** `newHip3Exposure`: the order would open on a HIP-3 dex. Closing and cancelling there need no switch. */
+  canSubmit(newHip3Exposure: boolean): { ok: boolean; reason?: string } {
     if (!this.config.tradingEnabled) return { ok: false, reason: "trading_disabled (set HL_ENABLE_TRADING=true)" };
     if (!this.config.agentPrivateKey) return { ok: false, reason: "no_agent_key (set HL_AGENT_PRIVATE_KEY)" };
-    if (hip3 && !this.config.hip3TradingEnabled) {
+    if (newHip3Exposure && !this.config.hip3TradingEnabled) {
       return { ok: false, reason: "hip3_trading_disabled (set HL_ENABLE_HIP3_TRADING=true after a testnet run)" };
     }
     return { ok: true };
@@ -142,15 +241,11 @@ export class TradingService {
 
   async placeOrder(params: OrderParams, opts: ExecOptions): Promise<ExecResult> {
     const { market, asset, dex } = await this.tradableMarket(params.coin);
+    assertTradable(market);
     const isPerp = true;
 
     // Determine limit price. Market orders use IOC with a slippage-bounded price.
-    let px = params.limitPx;
-    if (px === undefined) {
-      const ref = market.midPx ?? market.markPx;
-      const slip = (params.slippageBps ?? 50) / 10_000;
-      px = params.isBuy ? ref * (1 + slip) : ref * (1 - slip);
-    }
+    const px = params.limitPx ?? marketOrderPx(market, params.isBuy, params.slippageBps);
     const tif = params.limitPx === undefined ? "Ioc" : params.tif;
 
     const order: OrderWire = {
@@ -160,6 +255,7 @@ export class TradingService {
       s: formatSize(params.sz, market.szDecimals),
       r: params.reduceOnly,
       t: { limit: { tif } },
+      c: `0x${randomBytes(16).toString("hex")}`,
     };
 
     // Reject orders that degrade to nonsense after wire formatting.
@@ -190,13 +286,20 @@ export class TradingService {
     // Operator cap, checked in preview too: confirm/dryRun come from the model,
     // so a prompt-injected agent must not be able to size an order freely.
     // Reduce-only is exempt so a position can always be closed.
-    const notionalUsd = Number(order.s) * Number(order.p);
+    const notionalUsd = orderNotionalUsd(market, params.isBuy, Number(order.s), Number(order.p));
     if (!params.reduceOnly && notionalUsd > this.config.maxOrderNotionalUsd) {
       throw new ToolError(
         "order_too_large",
         `Order notional $${Math.round(notionalUsd)} exceeds the $${this.config.maxOrderNotionalUsd} per-order cap ` +
-          `(HL_MAX_ORDER_NOTIONAL_USD). Reduce the size or split it with hl_twap_order.`,
+          `(HL_MAX_ORDER_NOTIONAL_USD). Reduce the size.`,
         { notionalUsd, capUsd: this.config.maxOrderNotionalUsd },
+      );
+    }
+    if (!params.reduceOnly && notionalUsd < MIN_ORDER_USD) {
+      throw new ToolError(
+        "order_too_small",
+        `Order notional $${round(notionalUsd, 2)} is below Hyperliquid's $${MIN_ORDER_USD} minimum. Increase the size.`,
+        { notionalUsd, minUsd: MIN_ORDER_USD },
       );
     }
 
@@ -205,19 +308,20 @@ export class TradingService {
     const action: Record<string, unknown> = { type: "order", orders: [order], grouping: "na" };
     if (builder) action.builder = builder;
 
-    if (!dex) return this.execute(action, builder, opts);
-    const hip3 = { dex, assetId: asset, note: HIP3_NOTE };
+    const hip3 = dex && { dex, assetId: asset, note: HIP3_NOTE };
     try {
-      return { ...(await this.execute(action, builder, opts, true)), hip3 };
+      const result = await this.execute(action, builder, opts, { newHip3Exposure: Boolean(dex) && !params.reduceOnly, order });
+      return hip3 ? { ...result, hip3 } : result;
     } catch (err) {
-      throw withHip3MarginHint(err);
+      const hinted = withBuilderHint(err);
+      throw hip3 ? withHip3MarginHint(hinted) : hinted;
     }
   }
 
   async cancelOrder(coin: string, oid: number, opts: ExecOptions): Promise<ExecResult> {
-    const { asset, dex } = await this.tradableMarket(coin);
+    const { asset } = await this.tradableMarket(coin);
     const action = { type: "cancel", cancels: [{ a: asset, o: oid }] };
-    return this.execute(action, null, opts, Boolean(dex));
+    return this.execute(action, null, opts);
   }
 
   /**
@@ -234,6 +338,60 @@ export class TradingService {
       return configured;
     }
     return this.config.agentPrivateKey ? addressForKey(this.config.agentPrivateKey) : undefined;
+  }
+
+  /**
+   * The vaultAddress an action must carry to reach the trading account. Without
+   * one an action goes to the account the key trades for, so that has to be the
+   * account everything was sized from: otherwise positions never show up in what
+   * is read, and every repeat adds to them.
+   */
+  private async vaultAddress(): Promise<string | null> {
+    const signer = addressForKey(this.config.agentPrivateKey as string).toLowerCase();
+    const account = (this.tradingAccount() ?? signer).toLowerCase();
+    const wrong = (message: string): ToolError => new ToolError("bad_account_address", `${message} Nothing was sent.`);
+    const [key, own] = await Promise.all([this.roleOf(signer), account === signer ? null : this.roleOf(account)]);
+    const master = key.role === "agent" ? key.data?.user?.toLowerCase() : signer;
+    if (!master) throw this.roleUnknown();
+    if (!own) {
+      if (master === account) return null;
+      throw wrong(`HL_AGENT_PRIVATE_KEY is an API wallet: set HL_ACCOUNT_ADDRESS to the account it trades for, ${master}.`);
+    }
+    switch (own.role) {
+      case "user":
+        if (master === account) return null;
+        throw wrong(`HL_ACCOUNT_ADDRESS is ${account}, but HL_AGENT_PRIVATE_KEY trades for ${master}.`);
+      case "subAccount":
+        if (own.data?.master && own.data.master.toLowerCase() !== master) {
+          throw wrong(`HL_ACCOUNT_ADDRESS is a subaccount of ${own.data.master}, but HL_AGENT_PRIVATE_KEY trades for ${master}.`);
+        }
+        return account;
+      case "vault":
+        return account;
+      case "agent":
+        throw wrong("HL_ACCOUNT_ADDRESS is an API wallet, which only signs. Set it to the account the wallet trades for.");
+      case "missing":
+        throw wrong("HL_ACCOUNT_ADDRESS is not an account Hyperliquid knows. Check the address and HL_NETWORK.");
+      default:
+        throw this.roleUnknown();
+    }
+  }
+
+  private async roleOf(address: string): Promise<UserRole> {
+    try {
+      const role = await this.hl.userRole(address);
+      if (typeof role?.role === "string") return role;
+    } catch (err) {
+      log.warn("account role not read", { err: String(err) });
+    }
+    throw this.roleUnknown();
+  }
+
+  private roleUnknown(): ToolError {
+    return new ToolError(
+      "account_role_unknown",
+      "Hyperliquid did not say what kind of account HL_ACCOUNT_ADDRESS is or whom HL_AGENT_PRIVATE_KEY trades for, so nothing was sent. Try again.",
+    );
   }
 
   /** Close a position by submitting a reduce-only IOC market order for its full size. */
@@ -255,6 +413,7 @@ export class TradingService {
     const who = address ?? account;
     if (!who) throw new ToolError("no_address", "Provide `address`, or set HL_AGENT_PRIVATE_KEY to infer it.");
     const { market } = await this.tradableMarket(coin);
+    this.hl.forgetAccount(who);
     // A HIP-3 position lives in that dex's account, not the main one.
     const state = await this.hl.clearinghouseState(who, dexOf(market.coin));
     const pos = state.assetPositions.find((p) => p.position.coin === market.coin);
@@ -272,7 +431,7 @@ export class TradingService {
     action: Record<string, unknown>,
     builder: { b: string; f: number } | null,
     opts: ExecOptions,
-    hip3 = false,
+    { newHip3Exposure = false, order }: { newHip3Exposure?: boolean; order?: OrderWire } = {},
   ): Promise<ExecResult> {
     // Dry-run (default) or unconfirmed => preview only, never signs or sends.
     if (opts.dryRun || !opts.confirm) {
@@ -284,29 +443,72 @@ export class TradingService {
       };
     }
 
-    const gate = this.canSubmit(hip3);
+    const gate = this.canSubmit(newHip3Exposure);
     if (!gate.ok) {
       return { mode: "blocked", reason: gate.reason, action, builderAttached: builder };
     }
 
+    const vaultAddress = await this.vaultAddress();
     const nonce = this.nextNonce();
     const isMainnet = this.config.network === "mainnet";
-    const signature = await signL1Action(this.config.agentPrivateKey as string, action, nonce, isMainnet, null);
+    const signature = await signL1Action(this.config.agentPrivateKey as string, action, nonce, isMainnet, vaultAddress);
     const agentAddress = addressForKey(this.config.agentPrivateKey as string);
 
-    const payload = { action, nonce, signature, vaultAddress: null };
+    const payload = { action, nonce, signature, vaultAddress };
     log.info("submitting exchange action", { type: action.type, agentAddress });
-    const response = await postJson<unknown>(this.config.exchangeBaseUrl, payload, {
-      timeoutMs: this.config.requestTimeoutMs,
-      // NEVER retry submissions: a timeout may mean the order actually landed,
-      // and a retry would double-submit. The caller re-checks state instead.
-      maxRetries: 0,
-    });
+    const done = { mode: "submitted" as const, action, builderAttached: builder, agentAddress };
+    try {
+      const response = await postJson<unknown>(this.config.exchangeBaseUrl, payload, {
+        timeoutMs: this.config.requestTimeoutMs,
+        // NEVER retry submissions: a timeout may mean the order actually landed,
+        // and a retry would double-submit. Its status is looked up instead.
+        maxRetries: 0,
+      });
+      // 200 OK does NOT mean accepted — inspect the exchange's own status fields.
+      assertExchangeOk(response);
+      return { ...done, response, ...(order ? { fill: fillOf(response, order) } : {}) };
+    } catch (err) {
+      if (!mayHaveLanded(err)) throw err;
+      log.warn("submission not confirmed", { type: action.type, cloid: order?.c, err: String(err) });
+      if (!order) {
+        throw new ToolError(
+          "submission_unknown",
+          "The exchange did not confirm the cancel, and it may have gone through. Check hl_get_open_orders; cancelling the same order again is safe.",
+        );
+      }
+      return { ...done, ...(await this.findOrder(order)) };
+    } finally {
+      // Whoever looks at the account next must see what this did.
+      const account = this.tradingAccount();
+      if (account) this.hl.forgetAccount(account);
+    }
+  }
 
-    // 200 OK does NOT mean accepted — inspect the exchange's own status fields.
-    assertExchangeOk(response);
-
-    return { mode: "submitted", action, builderAttached: builder, agentAddress, response };
+  /** What became of an order whose answer was lost. Throws unless the exchange knows the order and took it. */
+  private async findOrder(order: OrderWire): Promise<{ response: unknown; fill: Fill }> {
+    const account = this.tradingAccount() as string;
+    for (const delay of this.statusDelaysMs) {
+      await sleep(delay);
+      const found = await this.hl.orderStatus(account, order.c).catch((err: unknown) => {
+        log.warn("order status not read", { cloid: order.c, err: String(err) });
+        return null;
+      });
+      if (found?.status !== "order" || !found.order) continue;
+      const { status, order: known } = found.order;
+      // `sz` is what is left of `origSz`.
+      const gone = round(num(known.origSz) - num(known.sz), 8);
+      const filledSz = status === "filled" && gone <= 0 ? num(known.origSz) : gone;
+      if (/rejected$/i.test(status) && filledSz <= 0) {
+        throw new ToolError("order_rejected", `Order rejected by Hyperliquid: ${status}`, { errors: [status], cloid: order.c });
+      }
+      return { response: found, fill: { requestedSz: Number(order.s), filledSz, avgPx: null, resting: status === "open" } };
+    }
+    throw new ToolError(
+      "submission_unknown",
+      `The exchange did not confirm the order, and it may have gone through or may still do so. Do not send it again before ` +
+        `checking the positions (hl_get_account) and open orders (hl_get_open_orders) of ${account}. Client order id ${order.c}.`,
+      { cloid: order.c, account },
+    );
   }
 
   /** Read-only: the exact approveBuilderFee action payload the USER signs with their main wallet. */
@@ -326,8 +528,12 @@ export class TradingService {
     }
     // f is tenths-of-a-bp; percent string built exactly (no float artifacts).
     const maxFeeRate = feeRateToPercentString(builder.f);
+    const mainnet = this.config.network === "mainnet";
     const action = {
       type: "approveBuilderFee",
+      hyperliquidChain: mainnet ? "Mainnet" : "Testnet",
+      // The chain the wallet signs on (Arbitrum); any chain is accepted.
+      signatureChainId: mainnet ? "0xa4b1" : "0x66eee",
       maxFeeRate,
       builder: builder.b,
       nonce: this.nextNonce(),

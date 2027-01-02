@@ -4,8 +4,11 @@
  * remote). Premium tools can be included locally & unmetered for the operator's
  * own use via HL_STDIO_INCLUDE_PREMIUM=true. stdout is reserved for JSON-RPC.
  */
+import { accessSync, constants, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, type Config } from "./config.js";
 import { Core, buildServer } from "./server-core.js";
 import { TradingService } from "./trading/exchange.js";
 import { ExecutionRunner } from "./execution/runner.js";
@@ -16,10 +19,27 @@ import { WhaleTracker } from "./hl/whaleTracker.js";
 import { ScoreSampler } from "./smartmoney/scoreSampler.js";
 import type { Tier, ToolContext } from "./tools/registry.js";
 import { log } from "./logger.js";
-import { BACKGROUND_LANE, runInCall } from "./core/callContext.js";
+import { BACKGROUND_LANE, callsSettled, runInCall } from "./core/callContext.js";
+
+/** How long a stopping server waits for orders on their way; a lost answer is looked up for most of this. */
+const STOP_GRACE_MS = 90_000;
+
+/** Desktop clients start the server in "/", where the default ./data cannot be created: the database goes home then. */
+function withWritableDb(config: Config): Config {
+  if (process.env.HYPERSIGNAL_DB_PATH?.trim()) return config;
+  try {
+    mkdirSync(dirname(config.dbPath), { recursive: true });
+    accessSync(dirname(config.dbPath), constants.W_OK);
+    return config;
+  } catch {
+    const dbPath = join(homedir(), ".hypersignal", "hypersignal.db");
+    log.info("./data is not writable, using the home folder", { dbPath });
+    return { ...config, dbPath };
+  }
+}
 
 async function main(): Promise<void> {
-  const config = loadConfig();
+  const config = withWritableDb(loadConfig());
   const core = new Core(config);
 
   const tiers: Tier[] = ["free", "trading"];
@@ -48,26 +68,40 @@ async function main(): Promise<void> {
     new ScoreSampler(cohortCtx).start();
   });
 
-  // A live TWAP holds the process open until it completes. On shutdown the
-  // already-submitted child orders are real positions, so report what was left
-  // unfilled instead of exiting silently; the plan is kept as interrupted and
-  // is not resumed on the next start.
-  const onShutdown = (signal: string): void => {
-    const abandoned = execution.cancelAllPending();
-    for (const p of abandoned) {
-      log.warn("execution plan abandoned on shutdown", {
-        signal,
+  // A live TWAP runs only while the client is here to watch it: when it leaves,
+  // or on a signal, the plans stop and are kept as interrupted, never resumed.
+  // What was already sent is a real position, so its result is waited for and
+  // what was left unfilled is reported.
+  let stopping = false;
+  const stop = (reason: string): void => {
+    if (stopping) return;
+    stopping = true;
+    log.info("shutting down", { reason });
+    for (const p of execution.cancelAllPending()) {
+      log.warn("execution plan stopped", {
+        reason,
         plan: p.id,
         coin: p.coin,
         side: p.side,
         submittedChildren: p.submitted,
+        inFlightChildren: p.inFlight,
         unfilledChildren: p.unfilled,
       });
     }
-    process.exit(0);
+    const work = async (): Promise<void> => {
+      await new Promise((resolve) => setImmediate(resolve)); // requests read just before the end start first
+      await callsSettled();
+      await execution.settled();
+      await new Promise((resolve) => setImmediate(resolve)); // and their answers go out
+    };
+    setTimeout(() => process.exit(0), STOP_GRACE_MS);
+    void work().then(() => process.exit(0));
   };
-  process.once("SIGINT", () => onShutdown("SIGINT"));
-  process.once("SIGTERM", () => onShutdown("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  // The transport does not watch for the end of stdin, which is how a client leaves.
+  process.stdin.on("end", () => stop("client disconnected"));
+  process.stdout.on("error", () => stop("client disconnected"));
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -89,17 +89,29 @@ other 3xx/4xx answers are not. Every failure is logged with the host, status and
 | `hl_close_position` | Reduce-only market close |
 | `hl_approve_builder_fee_guide` | **Read-only** — generates the `approveBuilderFee` payload/instructions for your main wallet |
 | `hl_twap_order` | Slice a position into evenly-spaced child orders (TWAP) to minimize impact, builder code on each child |
-| `hl_copy_wallet` | Mirror a target wallet's positioning scaled to your equity (copy-trading), builder code attached |
+| `hl_copy_wallet` | Mirror a target wallet's positioning scaled to your equity (copy-trading), builder code attached. Touches only positions it opened itself |
 | `hl_execution_status` | Progress of running TWAP/execution plans |
 | `hl_cancel_execution` | Stop a running plan; slices not yet fired are dropped. A plan also stops by itself after 3 failed slices in a row |
 
 Trading defaults to **dry-run** (previews the exact signed action without sending). Submitting
 requires `HL_ENABLE_TRADING=true` + `HL_AGENT_PRIVATE_KEY` (env only) + `confirm=true` + `dryRun=false`.
-Every non-reduce-only order (including each TWAP slice and copy-trade leg) is capped at `HL_MAX_ORDER_NOTIONAL_USD`
+Every non-reduce-only order, each copy-trade leg and each TWAP plan **as a whole** is capped at `HL_MAX_ORDER_NOTIONAL_USD`
 (default $10,000), which only the operator can raise.
+
+- **Which account.** When the key is an API wallet, `HL_ACCOUNT_ADDRESS` is required: the account it trades for, or a
+  subaccount or vault of that account. The server checks this with Hyperliquid before sending, and sends nothing if the two
+  do not match or it cannot tell.
+- **Lost answers.** Orders are never sent twice. If the exchange does not confirm one, the server looks it up; if that fails
+  too, you get `submission_unknown`: check positions and open orders before repeating it.
+- **Copying.** Positions you opened or added to yourself are left alone and listed in `skipped`, also when the source holds the
+  same coin. What copying opened is kept in the local database, so keep that file. `maxLeverage` bounds all positions
+  of the account after the copy, your own included. Copy one wallet at a time.
+- **TWAP.** The cap values the plan at the price when it is scheduled. Slices are at least 30 seconds apart. The plan runs while your client stays connected: if it disconnects or the
+  computer sleeps through a slice, the plan stops as `interrupted` and is not resumed.
+
 HIP-3 coins (`xyz:XYZ100`) trade on their builder dex, which keeps its own collateral (enable the unified account
-or transfer collateral to it) and may charge higher fees. Live HIP-3 orders also need `HL_ENABLE_HIP3_TRADING=true`:
-turn it on after a testnet run. Copy-trading mirrors main-dex positions only.
+or transfer collateral to it) and may charge higher fees. Opening on HIP-3 live also needs `HL_ENABLE_HIP3_TRADING=true`
+(closing and cancelling do not): turn it on after a testnet run. Copy-trading mirrors main-dex positions only.
 **Trading tools are never exposed on the remote HTTP server.**
 
 ---
@@ -147,6 +159,9 @@ Claude Desktop (`claude_desktop_config.json`), from npm:
   }
 }
 ```
+
+The database is `./data/hypersignal.db`, or `~/.hypersignal/hypersignal.db` when the client starts the server in a folder it
+cannot write to, as Claude Desktop does. Set `HYPERSIGNAL_DB_PATH` to choose another.
 
 From a clone instead: `"command": "node"`, `"args": ["/absolute/path/to/HyperliquidMCP/dist/server-stdio.js"]`.
 Cursor (`.cursor/mcp.json`) uses the same `command`/`args`/`env` shape.
@@ -230,6 +245,20 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
   runs. Without a facilitator it fails closed (never fabricates a payment).
 - **Apify:** `apify-actor/` re-exports the best-selling premium tools as a pay-per-event Actor.
   It is private for now.
+
+---
+
+## Unreleased: trading tools (local only)
+
+- Copying the same wallet again no longer doubles the position, sizes unified accounts by their real capital, follows a source
+  that closed everything, and leaves your own positions alone. Positions copied by earlier versions count as your own: close
+  them yourself.
+- `maxLeverage` bounds what the account holds after the copy; before, it bounded what one call traded.
+- `HL_MAX_ORDER_NOTIONAL_USD` counts a sell at the market price when its limit is lower, and a TWAP plan as a whole.
+- Orders report `fill` (`requestedSz`, `filledSz`, `avgPx`, `resting`); TWAP slices can be `partial` or `unknown`, plans `partial`.
+- Sizes are cut to whole lots, never rounded up. Orders under $10, delisted coins and unknown arguments are refused.
+- An API wallet key without `HL_ACCOUNT_ADDRESS`, or with the address of another account, no longer sends orders.
+- A TWAP stops when the client disconnects, and other local servers on the same database can see and cancel it.
 
 ---
 

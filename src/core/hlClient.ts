@@ -18,6 +18,8 @@ import type {
   SpotClearinghouseState,
   SpotMetaAndAssetCtxs,
   OpenOrder,
+  OrderStatus,
+  UserRole,
   UserFill,
   Portfolio,
   PredictedFundings,
@@ -31,6 +33,7 @@ import type {
  */
 const WEIGHT_LIGHT = 2;
 const WEIGHT_INFO = 20;
+const WEIGHT_USER_ROLE = 60;
 const ITEMS_PER_WEIGHT = 20;
 const CANDLES_PER_WEIGHT = 60;
 const MAX_CANDLES = 5_000;
@@ -215,6 +218,23 @@ export class HyperliquidClient {
   clearinghouseState(user: string, dex?: string): Promise<ClearinghouseState> {
     return this.cache.getOrLoad(`chs:${user.toLowerCase()}:${dex ?? ""}`, TTL.account, () =>
       this.info<ClearinghouseState>({ type: "clearinghouseState", user, ...(dex ? { dex } : {}) }, WEIGHT_LIGHT),
+    );
+  }
+
+  /** Makes the next reads of this account go to the exchange: an order must not be sized from what it held a few seconds ago. */
+  forgetAccount(user: string): void {
+    for (const read of ["chs", "spot", "mode", "oo", "fills"]) this.cache.drop(`${read}:${user.toLowerCase()}`);
+  }
+
+  /** What became of an order, by its client id. Never cached. */
+  orderStatus(user: string, cloid: string): Promise<OrderStatus> {
+    return this.info<OrderStatus>({ type: "orderStatus", user, oid: cloid }, WEIGHT_LIGHT);
+  }
+
+  /** What kind of account an address is: "user", "agent", "vault", "subAccount" or "missing". */
+  userRole(user: string): Promise<UserRole | null> {
+    return this.cache.getOrLoad(`role:${user.toLowerCase()}`, TTL.metadata, () =>
+      this.info<UserRole | null>({ type: "userRole", user }, WEIGHT_USER_ROLE),
     );
   }
 

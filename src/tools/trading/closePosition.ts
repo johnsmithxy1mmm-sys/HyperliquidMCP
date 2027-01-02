@@ -1,6 +1,16 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { ToolError } from "../../core/errors.js";
+import { round } from "../../core/format.js";
+import type { Fill } from "../../trading/exchange.js";
+
+function closed(coin: string, fill: Fill | undefined): string {
+  if (!fill || fill.filledSz === null) return `Submitted reduce-only close for ${coin}; the exchange did not report the fill, so check the position.`;
+  const left = round(fill.requestedSz - fill.filledSz, 8);
+  return left > 0
+    ? `Closed only ${fill.filledSz} of ${fill.requestedSz} ${coin}: ${left} ${coin} is still open. Call again to close the rest.`
+    : `Closed ${fill.filledSz} ${coin}.`;
+}
 
 export const closePosition: ToolDef = {
   name: "hl_close_position",
@@ -22,6 +32,7 @@ export const closePosition: ToolDef = {
     builderAttached: z.record(z.string(), z.any()).nullable(),
     agentAddress: z.string().optional(),
     response: z.any().optional(),
+    fill: z.record(z.string(), z.any()).optional().describe("requestedSz, filledSz (null: not reported), avgPx, and whether the rest is resting on the book."),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run: async (args, ctx) => {
@@ -33,7 +44,7 @@ export const closePosition: ToolDef = {
     );
     const summary =
       result.mode === "submitted"
-        ? `Submitted reduce-only close for ${args.coin}.`
+        ? closed(String(args.coin), result.fill)
         : result.mode === "blocked"
           ? `Close of ${args.coin} blocked (${result.reason}); not submitted.`
           : `Dry-run: would close ${args.coin}. Set confirm=true & dryRun=false to submit.`;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { ToolError } from "../../core/errors.js";
+import type { ExecResult } from "../../trading/exchange.js";
 
 const TRADING_DISCLAIMER =
   "⚠️ Places a REAL order via your agent wallet when confirm=true and dry-run is off. " +
@@ -15,7 +16,8 @@ export const placeOrder: ToolDef = {
     "Place a limit or market perp order through YOUR local agent wallet, with the HyperSignal builder code attached. " +
     "Dry-run by default (previews the exact signed action without sending). Set confirm=true AND dryRun=false to submit. " +
     "HIP-3 coins ('xyz:XYZ100') trade on their builder dex, which keeps its own collateral and may charge higher fees; " +
-    "live HIP-3 orders also need HL_ENABLE_HIP3_TRADING=true. " +
+    "live HIP-3 orders also need HL_ENABLE_HIP3_TRADING=true (closing and cancelling there do not). " +
+    "Error submission_unknown means the order may have filled: check before sending it again. " +
     TRADING_DISCLAIMER,
   inputSchema: {
     coin: z.string().describe("Perp coin symbol, e.g. 'BTC', or a HIP-3 coin like 'xyz:XYZ100'."),
@@ -35,6 +37,7 @@ export const placeOrder: ToolDef = {
     builderAttached: z.record(z.string(), z.any()).nullable(),
     agentAddress: z.string().optional(),
     response: z.any().optional(),
+    fill: z.record(z.string(), z.any()).optional().describe("requestedSz, filledSz (null: not reported), avgPx, and whether the rest is resting on the book."),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run: async (args, ctx) => {
@@ -53,12 +56,17 @@ export const placeOrder: ToolDef = {
       },
       { confirm, dryRun },
     );
-    return { summary: summarize(result.mode, String(args.coin), String(args.side)), data: result };
+    return { summary: summarize(result, String(args.coin), String(args.side)), data: result };
   },
 };
 
-function summarize(mode: string, coin: string, side: string): string {
-  if (mode === "submitted") return `Submitted ${side} ${coin} order.`;
-  if (mode === "blocked") return `Order blocked (not submitted). ${coin} ${side}.`;
+function summarize({ mode, reason, fill }: ExecResult, coin: string, side: string): string {
+  if (mode === "submitted") {
+    if (!fill || (fill.filledSz === null && !fill.resting)) return `Submitted ${side} ${coin} order; the exchange did not report the fill.`;
+    if (fill.filledSz === null) return `Submitted ${side} ${coin} order: ${fill.requestedSz} ${coin} rests on the book, not filled yet.`;
+    const rest = fill.filledSz >= fill.requestedSz ? "" : fill.resting ? "; the rest is resting on the book" : "; the rest was not filled and is cancelled";
+    return `Submitted ${side} ${coin} order: filled ${fill.filledSz} of ${fill.requestedSz}${rest}.`;
+  }
+  if (mode === "blocked") return `Order blocked (${reason}); not submitted. ${coin} ${side}.`;
   return `Dry-run preview for ${side} ${coin}. Set confirm=true and dryRun=false to submit.`;
 }
