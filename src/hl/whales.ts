@@ -5,8 +5,11 @@
  */
 import type { ToolContext } from "../tools/registry.js";
 import { normalizeAccount, accountStateFor, resolveDex, type NormalizedAccount, type NormalizedPosition } from "./account.js";
-import { round } from "../core/format.js";
+import { isAddress, round } from "../core/format.js";
 import { log } from "../logger.js";
+import type { CohortResolution } from "./cohort.js";
+import { snapshotPeriodMin } from "./cohortRefresh.js";
+import { compareWallets, positionsOf, type WalletComparison } from "./whaleChange.js";
 
 export interface CohortAccount {
   address: string;
@@ -53,6 +56,64 @@ export async function fetchCohortAccounts(
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, addresses.length) }, worker));
   return out;
+}
+
+/** Calls closer together than this do not add another snapshot of the same wallet. */
+const ON_CALL_MIN_GAP_MS = 5 * 60_000;
+
+/** Who records the baselines a call compares against: the background tracker, or only calls like it. */
+export function snapshotSource(cohort: CohortResolution, dex: string | undefined): "background" | "on_call" {
+  return dex || cohort.source === "arg" ? "on_call" : "background";
+}
+
+/** What `accounts` traded since their snapshots about `ageMs` old. */
+export function changesSince(
+  ctx: ToolContext,
+  accounts: CohortAccount[],
+  dex: string | undefined,
+  now: number,
+  ageMs: number,
+  toleranceMs: number,
+): WalletComparison {
+  const baseline = new Map(
+    accounts.flatMap(({ address }) => {
+      const snapshot = ctx.store.walletPositions.nearest(address, dex ?? "", now - ageMs, toleranceMs);
+      return snapshot ? [[address, snapshot] as const] : [];
+    }),
+  );
+  return compareWallets(new Map(accounts.map((a) => [a.address, positionsOf(a.account)])), baseline, now);
+}
+
+/** Wallets the tracker follows: the leaderboard candidates, HL_WHALE_ADDRESSES and the current cohort. */
+export function trackedWallets({ config, store }: ToolContext): string[] {
+  const manual = config.whaleAddresses.filter(isAddress).map((a) => a.toLowerCase());
+  if (!config.leaderboardUrl) return [...new Set(manual)];
+  // The current cohort too: a whale that closed and withdrew leaves the
+  // leaderboard pool, but must stay for the rest of its 24h.
+  return [...new Set([...store.cohort.candidates(), ...manual, ...(store.cohort.get()?.addresses ?? [])])];
+}
+
+/** Record what a call loaded, for the wallets and dexes the tracker does not cover. */
+export function recordOnCall(
+  ctx: ToolContext,
+  cohort: CohortResolution,
+  accounts: CohortAccount[],
+  dex: string | undefined,
+  now: number,
+): void {
+  const tracked = new Set(cohort.source === "arg" ? trackedWallets(ctx) : cohort.addresses);
+  for (const { address, account } of accounts) {
+    if (ctx.store.walletPositions.nearest(address, dex ?? "", now, ON_CALL_MIN_GAP_MS)) continue;
+    ctx.store.walletPositions.record(address, dex ?? "", positionsOf(account), now, tracked.has(address));
+  }
+}
+
+/** Why a change is missing. */
+export function noHistoryNote(source: "background" | "on_call", walletsLoaded: number): string {
+  if (walletsLoaded === 0) return "No cohort wallet loaded, so nothing could be compared. Retry shortly.";
+  return source === "background"
+    ? `Position history is still being collected: snapshots are taken in the background about every ${snapshotPeriodMin()} minutes, so changes appear once one is old enough.`
+    : "No position history for these wallets on this dex: they are recorded only when this tool is called. Call again after the period you want to compare.";
 }
 
 export interface CoinAggregate {
@@ -123,7 +184,8 @@ function accumEntry(m: Map<string, { pxSz: number; sz: number }>, p: NormalizedP
   m.set(p.coin, cur);
 }
 
-function blank(coin: string): CoinAggregate {
+/** A coin nobody holds. */
+export function blank(coin: string): CoinAggregate {
   return {
     coin,
     wallets: 0,

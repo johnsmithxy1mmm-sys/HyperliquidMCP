@@ -43,7 +43,7 @@ export const twapOrder: ToolDef = {
     planId: z.string().optional(),
     coin: z.string(),
     side: z.string(),
-    children: z.array(z.record(z.any())),
+    children: z.array(z.record(z.string(), z.any())),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run: async (args, ctx) => {
@@ -146,8 +146,8 @@ export const copyWallet: ToolDef = {
     myEquityUsd: z.number(),
     alreadyInSync: z.boolean(),
     deltaNotionalUsd: z.number(),
-    orders: z.array(z.record(z.any())),
-    results: z.array(z.record(z.any())).optional(),
+    orders: z.array(z.record(z.string(), z.any())),
+    results: z.array(z.record(z.string(), z.any())).optional(),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   run: async (args, ctx) => {
@@ -296,7 +296,7 @@ export const executionStatus: ToolDef = {
   title: "Execution status",
   description: "Status of TWAP/execution plans: child order progress. Pass planId for one plan, or omit to list all.",
   inputSchema: { planId: z.string().optional() },
-  outputSchema: { plans: z.array(z.record(z.any())) },
+  outputSchema: { plans: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   run: async (args, ctx) => {
     const { execution } = requireExecution(ctx);

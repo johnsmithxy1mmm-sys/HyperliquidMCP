@@ -10,6 +10,7 @@ import { AlertStore } from "./alertStore.js";
 import { SignalStore } from "./signalStore.js";
 import { CohortStore } from "./cohortStore.js";
 import { ScoreStore } from "./scoreStore.js";
+import { WalletPositionStore } from "./walletPositionStore.js";
 
 export class Warehouse {
   readonly snapshots: SqliteSnapshotStore;
@@ -17,6 +18,7 @@ export class Warehouse {
   readonly signals: SignalStore;
   readonly cohort: CohortStore;
   readonly scores: ScoreStore;
+  readonly walletPositions: WalletPositionStore;
 
   constructor(config: Config) {
     const db = getDb(config.dbPath);
@@ -25,5 +27,6 @@ export class Warehouse {
     this.signals = new SignalStore(db);
     this.cohort = new CohortStore(db);
     this.scores = new ScoreStore(db);
+    this.walletPositions = new WalletPositionStore(db);
   }
 }

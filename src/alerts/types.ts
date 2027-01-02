@@ -14,7 +14,7 @@ export interface AlertParams {
   /** price_move: fire when |return| over the window exceeds this fraction. */
   movePct?: number;
   windowMinutes?: number;
-  /** whale_net_flip: cohort of 0x addresses (or empty to use HL_WHALE_ADDRESSES). */
+  /** whale_net_flip: cohort of 0x addresses; empty = the server's own, picked automatically (see hl/cohort.ts). */
   cohort?: string[];
 }
 

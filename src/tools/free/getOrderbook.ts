@@ -20,8 +20,8 @@ export const getOrderbook: ToolDef = {
     midPx: z.number().nullable(),
     spread: z.number().nullable(),
     spreadBps: z.number().nullable(),
-    bids: z.array(z.record(z.any())),
-    asks: z.array(z.record(z.any())),
+    bids: z.array(z.record(z.string(), z.any())),
+    asks: z.array(z.record(z.string(), z.any())),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   run: async (args, ctx) => {

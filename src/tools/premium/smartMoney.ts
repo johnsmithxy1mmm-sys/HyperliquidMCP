@@ -10,6 +10,11 @@ import { calibrate } from "../../smartmoney/calibration.js";
 import { round, paginate } from "../../core/format.js";
 import { SCORE_HORIZON_DAYS } from "../../store/scoreStore.js";
 
+/** Wallets without a background profile fetched per call: each costs up to ~125 of the shared weight budget. */
+const MAX_LIVE_PROFILES = 8;
+/** The sampler runs daily; older than this, it has stopped and the profile is not current. */
+const MAX_PROFILE_AGE_MS = 36 * 3_600_000;
+
 export const smartMoneyScore: ToolDef = {
   name: "hl_smart_money_score",
   tier: "premium",
@@ -21,22 +26,26 @@ export const smartMoneyScore: ToolDef = {
     "IMPORTANT: this is a descriptive screener, NOT a validated predictor — the component weights are chosen by " +
     "judgement and have not been shown to predict future returns. Check `calibration` in the response for the " +
     "current out-of-sample evidence, and hl_score_calibration for detail. Use it to shortlist wallets to inspect, " +
-    "not as a forecast. Cohort resolves from `cohort` arg, the auto-refreshed leaderboard cohort, or HL_WHALE_ADDRESSES. " +
+    "not as a forecast. Trades are counted by order, over each wallet's latest 2,000 fills; `periodStart` says since when. The server's own whales are " +
+    "profiled daily in the background (`profileAgeSeconds`); at most 8 other wallets are analyzed per call, and " +
+    "`notAnalyzed` says how many were left out. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
-    cohort: z.array(z.string()).optional().describe("0x wallet addresses to score; else HL_WHALE_ADDRESSES."),
+    cohort: z.array(z.string()).optional().describe("0x wallet addresses to score; else the server's whale cohort."),
     topN: z.number().int().min(1).max(100).default(50),
-    lookbackDays: z.number().int().min(1).max(365).default(30),
+    lookbackDays: z.number().int().min(1).max(365).default(30).describe("Background profiles exist for 30 days only."),
     offset: z.number().int().min(0).default(0),
     limit: z.number().int().min(1).max(100).default(25),
   },
   outputSchema: {
     source: z.string(),
     cohortAgeSeconds: z.number().nullable(),
+    walletsRequested: z.number(),
     analyzed: z.number(),
-    ranked: z.array(z.record(z.any())),
+    notAnalyzed: z.number(),
+    ranked: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
-    calibration: z.record(z.any()),
+    calibration: z.record(z.string(), z.any()),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -44,10 +53,19 @@ export const smartMoneyScore: ToolDef = {
     const topN = (args.topN as number) ?? 50;
     const lookbackDays = (args.lookbackDays as number) ?? 30;
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, topN);
-    const profiles = await analyzeCohort(ctx, cohort.addresses, lookbackDays);
+    const now = Date.now();
+    const stored = cohort.addresses.flatMap((a) => ctx.store.scores.getProfile(a, lookbackDays, now - MAX_PROFILE_AGE_MS) ?? []);
+    const known = new Set(stored.map((s) => s.profile.address));
+    const missing = cohort.addresses.filter((a) => !known.has(a));
+    const live = await analyzeCohort(ctx, missing.slice(0, MAX_LIVE_PROFILES), lookbackDays);
+    // Kept for the next call, which then gets to the wallets this one left out.
+    // A caller's own wallets are not: the table would grow with every caller.
+    if (cohort.source !== "arg") for (const p of live) ctx.store.scores.saveProfile(p, lookbackDays, now);
+    const profiles = [...stored, ...live.map((profile) => ({ profile, at: now }))];
+    const notAnalyzed = cohort.addresses.length - profiles.length;
 
     const ranked = profiles
-      .map((p) => {
+      .map(({ profile: p, at }) => {
         const s = scoreTrader(p);
         return {
           address: p.address,
@@ -60,6 +78,9 @@ export const smartMoneyScore: ToolDef = {
           pnlSharpe: p.pnlSharpe,
           avgHoldMinutes: p.avgHoldMinutes,
           closedTrades: p.closedTrades,
+          historyTruncated: p.historyTruncated,
+          periodStart: p.periodStart,
+          profileAgeSeconds: Math.max(0, Math.round((now - at) / 1000)),
           components: s.components,
         };
       })
@@ -76,12 +97,15 @@ export const smartMoneyScore: ToolDef = {
     return {
       summary:
         `Screened ${profiles.length}/${cohort.addresses.length} wallets (source=${cohort.source}).` +
+        (notAnalyzed > 0 ? ` ${notAnalyzed} not analyzed: at most ${MAX_LIVE_PROFILES} per call are loaded live.` : "") +
         (top ? ` Top: ${top.address.slice(0, 10)}… score ${top.score} [${top.labels.join(",")}].` : "") +
         ` Score validation: ${calibration.verdict} (${counts.resolved} resolved of ${counts.total} observations).`,
       data: {
         source: cohort.source,
         cohortAgeSeconds: cohort.ageSeconds ?? null,
+        walletsRequested: cohort.addresses.length,
         analyzed: profiles.length,
+        notAnalyzed,
         ranked: page.items,
         nextOffset: page.nextOffset,
         calibration: {
@@ -94,7 +118,7 @@ export const smartMoneyScore: ToolDef = {
           note:
             calibration.verdict === "insufficient_data"
               ? "Not yet validated: the score is a descriptive screener over past results, not a proven predictor."
-              : "Spearman rank correlation between score and realized forward PnL over the horizon.",
+              : "Spearman rank correlation between score and forward perp PnL (realized and unrealized) over the horizon.",
         },
         disclaimer: ANALYTICS_DISCLAIMER,
       },
@@ -109,7 +133,7 @@ export const coordinationScan: ToolDef = {
   description:
     "Find wallets in a cohort that hold near-identical directional exposure right now (high cosine similarity of " +
     "their position vectors) — likely the same entity, a copy-bot, or a coordinated group. Returns clusters and the " +
-    "strongest pairs. Cohort = `cohort` arg or HL_WHALE_ADDRESSES. " +
+    "strongest pairs. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
     cohort: z.array(z.string()).optional(),
@@ -127,7 +151,7 @@ export const coordinationScan: ToolDef = {
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
     clusters: z.array(z.array(z.string())),
-    pairs: z.array(z.record(z.any())),
+    pairs: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

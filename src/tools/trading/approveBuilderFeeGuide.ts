@@ -12,7 +12,7 @@ export const approveBuilderFeeGuide: ToolDef = {
     "key. Not investment advice.",
   inputSchema: {},
   outputSchema: {
-    action: z.record(z.any()),
+    action: z.record(z.string(), z.any()),
     maxFeeRate: z.string(),
     builderAddress: z.string(),
     endpoint: z.string(),

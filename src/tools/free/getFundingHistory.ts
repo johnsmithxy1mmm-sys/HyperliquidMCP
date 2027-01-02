@@ -23,7 +23,7 @@ export const getFundingHistory: ToolDef = {
     avgHourly: z.number(),
     avgApr: z.number(),
     cumulative: z.number(),
-    entries: z.array(z.record(z.any())),
+    entries: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

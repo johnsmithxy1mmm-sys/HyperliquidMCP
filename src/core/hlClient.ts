@@ -16,6 +16,7 @@ import type {
   ClearinghouseState,
   OpenOrder,
   UserFill,
+  Portfolio,
   PredictedFundings,
   PerpDexEntry,
 } from "../hl/types.js";
@@ -30,13 +31,16 @@ const WEIGHT_INFO = 20;
 const ITEMS_PER_WEIGHT = 20;
 const CANDLES_PER_WEIGHT = 60;
 
-/** Hyperliquid serves only a user's 10,000 most recent fills, however they are paged. */
+/** Hyperliquid promises only a user's 10,000 most recent fills, however they are paged; it may serve more. */
 export const MAX_AVAILABLE_FILLS = 10_000;
 const TIME_RANGE_PAGE_LIMIT = 500;
 const FUNDING_MAX_PAGES = 10;
-const FILLS_PAGE_LIMIT = 2000;
-/** Hard bound on paging so one wallet can never monopolize the weight budget. */
-const FILLS_MAX_PAGES = 10;
+export const FILLS_PAGE_LIMIT = 2000;
+/**
+ * Hard bound on paging so one wallet can never monopolize the weight budget.
+ * One more than 10,000 / 2,000 pages need: pages overlap by at least one fill.
+ */
+const FILLS_MAX_PAGES = 11;
 
 export class HyperliquidClient {
   private readonly cache = new TtlLruCache();
@@ -199,6 +203,11 @@ export class HyperliquidClient {
       cursor = maxTime;
     }
     return all;
+  }
+
+  /** Account value and PnL history per period; the perp* periods cover perps on every dex. */
+  portfolio(user: string): Promise<Portfolio> {
+    return this.info<Portfolio>({ type: "portfolio", user });
   }
 
   /** Raw escape hatch for aggregation tools that need an uncached, custom Info request. */

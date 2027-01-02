@@ -1,10 +1,13 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
 import { resolveCohort } from "../../hl/cohort.js";
-import { fetchCohortAccounts, aggregateByCoin, cohortSizeFor, ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import {
+  fetchCohortAccounts, aggregateByCoin, blank, changesSince, cohortSizeFor, noHistoryNote, recordOnCall, snapshotSource,
+  ANALYTICS_DISCLAIMER,
+} from "../../hl/whales.js";
 import { resolveDexArg } from "../../hl/account.js";
 import { dexOf } from "../../hl/markets.js";
-import { round, shortHash } from "../../core/format.js";
+import { round } from "../../core/format.js";
 
 export const whalePositions: ToolDef = {
   name: "hl_whale_positions",
@@ -12,8 +15,9 @@ export const whalePositions: ToolDef = {
   title: "Aggregate whale positions by coin",
   description:
     "Aggregated positioning of a whale cohort for a coin (or all coins): total long/short size & notional, " +
-    "long/short wallet counts, weighted-average entry, net bias, and change vs 1h/24h ago. " +
-    "Cohort = `cohort` arg or HL_WHALE_ADDRESSES. " +
+    "long/short wallet counts, weighted-average entry, net bias, and what the same wallets " +
+    "bought (+) or sold (-) over 1h/24h: change in position size at the current price, so a price move alone is 0; coins they " +
+    "fully exited are listed with zero size, and a null change means no wallet holding the coin has a snapshot that old. Cohort = `cohort` arg or the server's own whales (the wallets with the largest open positions over the last 24h). " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
     coin: z.string().optional().describe("Restrict to one coin (a HIP-3 coin like 'xyz:XYZ100' reads its own dex); omit for all coins."),
@@ -31,7 +35,11 @@ export const whalePositions: ToolDef = {
     dex: z.string(),
     walletsCappedTo: z.number().nullable(),
     asOf: z.number(),
-    coins: z.array(z.record(z.any())),
+    snapshots: z.enum(["background", "on_call"]),
+    change1h: z.object({ walletsCompared: z.number(), baselineAgeMinutes: z.number().nullable() }),
+    change24h: z.object({ walletsCompared: z.number(), baselineAgeMinutes: z.number().nullable() }),
+    changeNote: z.string().nullable(),
+    coins: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -44,29 +52,37 @@ export const whalePositions: ToolDef = {
     const cohort = await resolveCohort(ctx, args.cohort as string[] | undefined, size.topN);
     const accounts = await fetchCohortAccounts(ctx, cohort.addresses, dex);
     const agg = aggregateByCoin(accounts);
-    // A wallet that failed to load would read as an exit: a partial cohort is
-    // neither compared against nor recorded as a baseline.
-    const complete = accounts.length === cohort.addresses.length;
-
     const now = Date.now();
-    let coins = [...agg.values()];
+    const change1h = changesSince(ctx, accounts, dex, now, 3_600_000, 1_800_000);
+    const change24h = changesSince(ctx, accounts, dex, now, 86_400_000, 6 * 3_600_000);
+    const snapshots = snapshotSource(cohort, dex);
+    if (snapshots === "on_call") recordOnCall(ctx, cohort, accounts, dex, now);
+
+    // Coins held at a baseline and by nobody now: a full exit is a change too.
+    const exited = [...new Set([...change1h.flows.keys(), ...change24h.flows.keys()])].filter((coin) => !agg.has(coin));
+    let coins = [...agg.values(), ...exited.map(blank)];
     if (coinFilter) coins = coins.filter((c) => c.coin.toUpperCase() === coinFilter);
     coins.sort((a, b) => Math.abs(b.netNtlUsd) - Math.abs(a.netNtlUsd));
 
-    // change vs 1h / 24h using snapshot store, keyed per coin+cohort.
-    const cohortKey = cohort.addresses.slice().sort().join(",");
-    const enriched = coins.map((c) => {
-      const key = `${c.coin}:${shortHash(cohortKey)}`;
-      const snap1h = ctx.snapshots.nearest("whalePositions", key, 3_600_000, 1_800_000);
-      const snap24h = ctx.snapshots.nearest("whalePositions", key, 86_400_000, 6 * 3_600_000);
-      if (complete) ctx.snapshots.record("whalePositions", key, { netNtlUsd: c.netNtlUsd }, now);
-      return {
-        ...c,
-        netBias: c.netNtlUsd >= 0 ? "long" : "short",
-        change1hUsd: complete ? delta(c.netNtlUsd, snap1h?.value) : null,
-        change24hUsd: complete ? delta(c.netNtlUsd, snap24h?.value) : null,
-      };
-    });
+    const changeOf = (comparison: typeof change1h, coin: string): number | null => {
+      const flow = comparison.flows.get(coin);
+      if (flow) return round(flow.flowUsd, 2);
+      // Held now, but by no compared wallet: unknown. Held by nobody at either moment: 0.
+      return comparison.walletsCompared === 0 || agg.has(coin) ? null : 0;
+    };
+    const enriched = coins.map((c) => ({
+      ...c,
+      netBias: c.netNtlUsd > 0 ? "long" : c.netNtlUsd < 0 ? "short" : "flat",
+      change1hUsd: changeOf(change1h, c.coin),
+      change24hUsd: changeOf(change24h, c.coin),
+    }));
+
+    const changeNote =
+      change1h.walletsCompared === 0 || change24h.walletsCompared === 0
+        ? noHistoryNote(snapshots, accounts.length)
+        : enriched.some((c) => c.change1hUsd === null || c.change24hUsd === null)
+          ? "A null change: no wallet holding that coin has a snapshot that old yet."
+          : null;
 
     const lead = enriched[0];
     return {
@@ -82,16 +98,13 @@ export const whalePositions: ToolDef = {
         dex: dex ?? "main",
         walletsCappedTo: size.cappedTo,
         asOf: now,
+        snapshots,
+        change1h: { walletsCompared: change1h.walletsCompared, baselineAgeMinutes: change1h.baselineAgeMinutes },
+        change24h: { walletsCompared: change24h.walletsCompared, baselineAgeMinutes: change24h.baselineAgeMinutes },
+        changeNote,
         coins: enriched,
         disclaimer: ANALYTICS_DISCLAIMER,
       },
     };
   },
 };
-
-function delta(current: number, prev: unknown): number | null {
-  if (prev && typeof prev === "object" && "netNtlUsd" in prev) {
-    return round(current - Number((prev as { netNtlUsd: number }).netNtlUsd), 2);
-  }
-  return null;
-}

@@ -26,7 +26,7 @@ export const TIERS: Record<TierName, TierConfig> = {
     name: "anonymous",
     monthlyPremiumCalls: 0,
     priceUsdMonth: 0,
-    description: "No API key: free-tier market data only. Premium requires a key or x402 payment.",
+    description: "No API key: free-tier market data. Beyond any trial calls, premium requires a key or x402 payment.",
   },
   free: {
     name: "free",
@@ -41,6 +41,9 @@ export const TIERS: Record<TierName, TierConfig> = {
     description: `Pro: unlimited analytics for $${PRO_PRICE_USD_MONTH}/month. How to get it: ${PRICING_URL}`,
   },
 };
+
+/** The way in for a caller without a key: every refusal that needs one says this. */
+export const FREE_KEY_STEP = `call hl_request_free_key: a free key, no signup, ${TIERS.free.monthlyPremiumCalls} premium calls/month`;
 
 export function tierFor(name: string | undefined | null): TierConfig {
   if (name && name in TIERS) return TIERS[name as TierName];

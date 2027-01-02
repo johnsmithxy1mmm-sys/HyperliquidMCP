@@ -18,8 +18,8 @@ export const cancelOrder: ToolDef = {
   outputSchema: {
     mode: z.string(),
     reason: z.string().optional(),
-    action: z.record(z.any()),
-    builderAttached: z.record(z.any()).nullable().optional(),
+    action: z.record(z.string(), z.any()),
+    builderAttached: z.record(z.string(), z.any()).nullable().optional(),
     agentAddress: z.string().optional(),
     response: z.any().optional(),
   },

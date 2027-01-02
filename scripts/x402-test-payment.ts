@@ -1,5 +1,5 @@
 /**
- * Manual end-to-end check of x402: pays for one premium call on a running server
+ * Manual end-to-end check of x402 v2: pays for one premium call on a running server
  * with a throwaway TESTNET key. Not part of the package or CI (it needs a live
  * facilitator and testnet USDC). Run a local server on Base Sepolia first:
  *
@@ -26,29 +26,29 @@ import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from 
 import type { Hex } from "viem";
 
 export interface PaymentRequirement {
+  scheme: string;
+  /** CAIP-2 id: the chain id is its second half. */
   network: string;
-  maxAmountRequired: string;
+  amount: string;
   payTo: string;
   asset: string;
   maxTimeoutSeconds: number;
   extra: { name: string; version: string };
 }
 
-const CHAIN_IDS: Record<string, number> = { "base-sepolia": 84532, base: 8453 };
-
-/** The X-PAYMENT header (base64 JSON) for one EIP-3009 `exact` payment of `req`. */
-export async function buildXPayment(
+/** The PaymentPayload (x402 v2, for `_meta["x402/payment"]`) of one EIP-3009 `exact` payment of `req`. */
+export async function buildPayment(
   req: PaymentRequirement,
   account: PrivateKeyAccount,
   now = Date.now(),
   nonce: Hex = `0x${randomBytes(32).toString("hex")}`,
-): Promise<string> {
-  const chainId = CHAIN_IDS[req.network];
+) {
+  const chainId = Number(/^eip155:(\d+)$/.exec(req.network)?.[1]);
   if (!chainId) throw new Error(`Unsupported network "${req.network}"`);
   const authorization = {
     from: account.address,
     to: req.payTo as Hex,
-    value: BigInt(req.maxAmountRequired),
+    value: BigInt(req.amount),
     validAfter: 0n,
     validBefore: BigInt(Math.floor(now / 1000) + req.maxTimeoutSeconds),
     nonce,
@@ -74,26 +74,34 @@ export async function buildXPayment(
     validAfter: authorization.validAfter.toString(),
     validBefore: authorization.validBefore.toString(),
   };
-  const payment = { x402Version: 1, scheme: "exact", network: req.network, payload: { signature, authorization: wire } };
-  return Buffer.from(JSON.stringify(payment)).toString("base64");
+  return { x402Version: 2, accepted: req, payload: { signature, authorization: wire } };
 }
 
 interface ToolResult {
   isError?: boolean;
   content?: Array<{ text?: string }>;
-  structuredContent?: { error?: string; x402?: { accepts: PaymentRequirement[] }; apiKey?: string; expiresAt?: string; renewed?: boolean };
+  structuredContent?: { error?: string; accepts?: PaymentRequirement[]; apiKey?: string; expiresAt?: string; renewed?: boolean };
+  _meta?: { "x402/payment-response"?: { success?: boolean; transaction?: string } };
 }
 
-async function callTool(server: string, tool: string, xPayment?: string, apiKey?: string): Promise<ToolResult> {
+async function callTool(server: string, tool: string, payment?: object, apiKey?: string): Promise<ToolResult> {
   const res = await fetch(server, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      ...(xPayment ? { "x-payment": xPayment } : {}),
       ...(apiKey ? { "x-api-key": apiKey } : {}),
     },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: tool === "hl_buy_pro" ? {} : { limit: 2 } } }),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: tool,
+        arguments: tool === "hl_buy_pro" ? {} : { limit: 2 },
+        ...(payment ? { _meta: { "x402/payment": payment } } : {}),
+      },
+    }),
   });
   const text = await res.text();
   const line = text.split("\n").find((l) => l.startsWith("data:"));
@@ -125,25 +133,30 @@ async function main(): Promise<void> {
   const apiKeyFile = arg("--api-key");
   const apiKey = apiKeyFile ? readFileSync(apiKeyFile, "utf8").trim() : undefined;
 
-  const first = await callTool(server, tool, undefined, apiKey);
-  if (!first.isError) {
+  // Without a key an empty payment is sent: it is refused with an invoice, while
+  // a call with no payment at all could be served as a free trial.
+  const first = await callTool(server, tool, apiKey ? undefined : {}, apiKey);
+  if (apiKey && !first.isError) {
     console.log(`No payment needed: ${(first.content?.[0]?.text ?? "").slice(0, 120)}`);
     return;
   }
-  const requirement = first.structuredContent?.x402?.accepts?.[0];
+  const requirement = first.structuredContent?.accepts?.[0];
   if (first.structuredContent?.error !== "payment_required" || !requirement) {
     throw new Error(`Expected a payment_required answer with x402 requirements, got: ${JSON.stringify(first).slice(0, 300)}`);
   }
-  console.log(`Server wants ${Number(requirement.maxAmountRequired) / 1e6} USDC on ${requirement.network}, paid to ${requirement.payTo}`);
+  console.log(`Server wants ${Number(requirement.amount) / 1e6} USDC on ${requirement.network}, paid to ${requirement.payTo}`);
 
-  const second = await callTool(server, tool, await buildXPayment(requirement, account), apiKey);
+  const second = await callTool(server, tool, await buildPayment(requirement, account), apiKey);
   if (second.isError) throw new Error(`Paid call failed: ${JSON.stringify(second.structuredContent ?? second.content).slice(0, 400)}`);
+  const receipt = second._meta?.["x402/payment-response"];
   const issued = second.structuredContent?.apiKey;
   if (issued && saveKey) {
     writeFileSync(saveKey, issued);
     chmodSync(saveKey, 0o600);
   }
-  console.log(`Paid call succeeded: ${(second.content?.[0]?.text ?? "").slice(0, 120)}`);
+  // An answer without a receipt was not paid for: a trial call, or a server that ignored the payment.
+  if (receipt?.success !== true) throw new Error("The server answered without a payment receipt: nothing was paid.");
+  console.log(`Paid call succeeded (tx ${receipt.transaction}): ${(second.content?.[0]?.text ?? "").slice(0, 120)}`);
   if (second.structuredContent?.expiresAt) console.log(`Pro runs until ${second.structuredContent.expiresAt} (renewed: ${second.structuredContent.renewed})`);
 }
 

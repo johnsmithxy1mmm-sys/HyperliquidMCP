@@ -15,7 +15,7 @@ export const signalTrackRecord: ToolDef = {
     type: z.string().optional().describe("Filter to one signal type (e.g. 'whale_net_flip', 'funding_apr')."),
   },
   outputSchema: {
-    records: z.array(z.record(z.any())),
+    records: z.array(z.record(z.string(), z.any())),
     note: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

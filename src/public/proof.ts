@@ -63,6 +63,8 @@ code{word-break:break-all;background:#f4f4f4;padding:.1rem .3rem}</style></head>
 scored against the price 24h later, direction-adjusted. Customer alerts are not included.</p>
 <table><tr><th>Type</th><th>Signals</th><th>Scored</th><th>Hit rate</th><th>Avg return</th><th>Median return</th></tr>${rows}</table>
 <h2>Smart-money score calibration</h2>
+<p>Does a higher score go with a higher return over the next 30 days? The return is the wallet's perp PnL, realized and unrealized,
+over its account value when scored. Observations start with v1.17.0.</p>
 <p>Verdict: <strong>${escapeHtml(c.verdict)}</strong> · n=${escapeHtml(c.n)} · Spearman ${escapeHtml(c.spearman ?? "n/a")} ·
 p=${escapeHtml(c.pValue ?? "n/a")} · observations ${escapeHtml(c.observations.resolved)}/${escapeHtml(c.observations.total)} resolved</p>
 ${quartiles ? `<ul>${quartiles}</ul>` : ""}

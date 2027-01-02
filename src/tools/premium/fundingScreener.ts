@@ -30,8 +30,8 @@ export const fundingScreener: ToolDef = {
   outputSchema: {
     scannedMarkets: z.number(),
     matched: z.number(),
-    results: z.array(z.record(z.any())),
-    venueSpreads: z.array(z.record(z.any())),
+    results: z.array(z.record(z.string(), z.any())),
+    venueSpreads: z.array(z.record(z.string(), z.any())),
     nextOffset: z.number().nullable(),
     disclaimer: z.string(),
   },

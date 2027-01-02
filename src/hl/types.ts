@@ -127,6 +127,9 @@ export interface UserFill {
   tid: number;
 }
 
+/** portfolio => [period, { pnlHistory: [[ms, "usd"], ...], ... }][], periods day..allTime and perpDay..perpAllTime. */
+export type Portfolio = Array<[string, { pnlHistory: Array<[number, string]> }]>;
+
 export interface PredictedFundingVenue {
   fundingRate: string;
   nextFundingTime: number;

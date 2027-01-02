@@ -36,7 +36,7 @@ export const createAlert: ToolDef = {
     aprThreshold: z.number().min(0).optional().describe("funding_apr: |APR| fraction (0.5 = 50%)."),
     movePct: z.number().min(MIN_MOVE_PCT).optional().describe("price_move: |return| fraction (0.05 = 5%, min 0.01)."),
     windowMinutes: z.number().int().min(5).max(1440).optional().describe("price_move lookback window."),
-    cohort: z.array(z.string()).max(100).optional().describe("whale_net_flip: up to 100 0x addresses (else HL_WHALE_ADDRESSES)."),
+    cohort: z.array(z.string()).max(100).optional().describe("whale_net_flip: up to 100 0x addresses; else the server's own whales, picked automatically (the wallets with the largest open positions over the last 24h)."),
     cooldownMinutes: z.number().int().min(5).max(10080).default(120).describe("Min gap between re-fires."),
   },
   outputSchema: { id: z.string(), type: z.string(), coin: z.string(), cooldownMinutes: z.number() },
@@ -89,7 +89,7 @@ export const listAlerts: ToolDef = {
   title: "List your standing alerts",
   description: "List the standing alerts registered under your API key, with their type, params, and last-fired time.",
   inputSchema: {},
-  outputSchema: { count: z.number(), alerts: z.array(z.record(z.any())) },
+  outputSchema: { count: z.number(), alerts: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   run: async (_args, ctx) => {
     const subject = requireOwner(ctx);
@@ -146,7 +146,7 @@ export const pollAlerts: ToolDef = {
       .optional()
       .describe("Acknowledge all events with id <= this value (from a previous reliable poll)."),
   },
-  outputSchema: { count: z.number(), acked: z.number(), events: z.array(z.record(z.any())) },
+  outputSchema: { count: z.number(), acked: z.number(), events: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   run: async (args, ctx) => {
     const subject = requireOwner(ctx);

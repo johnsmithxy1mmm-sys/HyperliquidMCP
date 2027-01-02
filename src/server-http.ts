@@ -17,6 +17,7 @@ import { BillingService } from "./billing/service.js";
 import { PRICING_URL } from "./billing/tiers.js";
 import { AlertEngine } from "./alerts/engine.js";
 import { CohortRefresher } from "./hl/cohortRefresh.js";
+import { WhaleTracker } from "./hl/whaleTracker.js";
 import { ScoreSampler } from "./smartmoney/scoreSampler.js";
 import type { ToolContext } from "./tools/registry.js";
 import { log } from "./logger.js";
@@ -68,12 +69,13 @@ async function main(): Promise<void> {
   const core = new Core(config);
   const billing = new BillingService(config);
 
-  // Keeps the whale cohort current without manual curation (no-op unless
-  // HL_LEADERBOARD_URL is set).
-  new CohortRefresher(config, core.store.cohort).start();
-
-  // Standing-alert engine: evaluates alerts server-side and builds the track record.
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
+  // Keeps the pool of whale candidates current without manual curation (no-op unless
+  // HL_LEADERBOARD_URL is set).
+  const whaleTracker = new WhaleTracker(cohortCtx);
+  const poolReady = new CohortRefresher(config, core.store.cohort).start(() => void whaleTracker.poolLoaded());
+  // Periodic position snapshots, and the cohort ranked from them.
+  whaleTracker.start(poolReady);
   // Telegram delivery is optional: without a token the server behaves as before.
   const telegram = config.telegram.botToken
     ? new TelegramBot(config.telegram.botToken, new TelegramStore(getDb(config.dbPath)), {
@@ -86,6 +88,7 @@ async function main(): Promise<void> {
   // Webhooks need no setup: a key only gets POSTs after setting a vetted https URL.
   const webhooks = new WebhookSender(new WebhookStore(getDb(config.dbPath)));
 
+  // Standing-alert engine: evaluates alerts server-side and builds the track record.
   const engine = new AlertEngine(core.hl, core.store, core.signer, cohortCtx, (subject, message, payload) => {
     if (telegram) void telegram.notify(subject, message);
     void webhooks.notify(subject, payload);
@@ -139,7 +142,7 @@ async function main(): Promise<void> {
   if (!envFlag("TRUST_PROXY")) {
     log.warn(
       "TRUST_PROXY is off: if this server sits behind Fly/Nginx/Caddy, all clients share one IP, " +
-        "so self-serve free keys will revoke each other. Set TRUST_PROXY=true when deployed behind a proxy.",
+        "so self-serve free keys will revoke each other and trial calls are shared. Set TRUST_PROXY=true when deployed behind a proxy.",
     );
   }
 
@@ -198,7 +201,8 @@ async function main(): Promise<void> {
       status: "ok",
       description: "Monetized MCP server for Hyperliquid analytics & signals.",
       endpoints: { health: "GET /healthz", mcp: `POST ${config.httpPath}`, trackRecord: "GET /track-record" },
-      hint: "Connect an MCP client to the /mcp endpoint (Streamable HTTP). Free tools need no key; premium tools require X-API-Key or x402.",
+      hint: "Connect an MCP client to the /mcp endpoint (Streamable HTTP). Free tools need no key; premium tools take X-API-Key or x402" +
+        (billing.trialCalls > 0 ? `, and give ${billing.trialCalls} trial calls a month without a key.` : "."),
       pricing: PRICING_URL,
     });
   });
@@ -206,8 +210,8 @@ async function main(): Promise<void> {
   app.post(config.httpPath, async (req: Request, res: Response) => {
     const apiKey = headerStr(req, "x-api-key") ?? bearer(req);
     const xPayment = headerStr(req, "x-payment");
-    const authorize = billing.authorizerFor({ apiKey, xPayment });
-    const subject = billing.subjectFor({ apiKey, xPayment });
+    const authorize = billing.authorizerFor({ apiKey, xPayment, clientIp: req.ip });
+    const subject = billing.subjectFor({ apiKey });
 
     // Stateless: fresh server + transport per request.
     const server = buildServer(core, {
@@ -217,6 +221,7 @@ async function main(): Promise<void> {
       mode: "http",
       subject,
       authorize,
+      keyRejected: apiKey !== undefined && subject === "anon",
       clientIp: req.ip,
       billing,
     });

@@ -42,7 +42,7 @@ export const vaultScreener: ToolDef = {
   outputSchema: {
     screened: z.number(),
     unavailable: z.array(z.string()),
-    vaults: z.array(z.record(z.any())),
+    vaults: z.array(z.record(z.string(), z.any())),
     disclaimer: z.string(),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -131,12 +131,14 @@ function deriveMetrics(d: VaultDetails): Record<string, unknown> {
   for (const r of returns) equity.push(equity[equity.length - 1] * (1 + r));
 
   const followers = d.followers ?? [];
-  const tvlUsd = followers.reduce((a, f) => a + num(f.vaultEquity), 0);
+  // The vault's whole capital: the API lists at most 100 followers, so their sum falls short.
+  const latest = avHistory[avHistory.length - 1];
+  const tvlUsd = latest ? num(latest[1]) : null;
   const leaderEquity = followers.find((f) => f.user && d.leader && f.user.toLowerCase() === d.leader.toLowerCase());
   const leaderShare =
     typeof d.leaderFraction === "number"
       ? d.leaderFraction
-      : tvlUsd > 0 && leaderEquity
+      : tvlUsd !== null && tvlUsd > 0 && leaderEquity
         ? num(leaderEquity.vaultEquity) / tvlUsd
         : null;
 
@@ -148,7 +150,7 @@ function deriveMetrics(d: VaultDetails): Record<string, unknown> {
     leader: d.leader ?? null,
     isClosed: d.isClosed ?? false,
     aprPct: typeof d.apr === "number" ? round(d.apr * 100, 2) : null,
-    tvlUsd: round(tvlUsd, 2),
+    tvlUsd: tvlUsd !== null ? round(tvlUsd, 2) : null,
     followers: followers.length,
     leaderSharePct: leaderShare !== null ? round(leaderShare * 100, 2) : null,
     ageDays,

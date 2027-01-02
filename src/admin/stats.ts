@@ -5,6 +5,7 @@
  * in-memory SQLite database.
  */
 import type Database from "better-sqlite3";
+import { TRIAL_PREFIX } from "../billing/db.js";
 
 export interface KeyStats {
   /** First 10 hex chars of the key's SHA-256 hash — enough to tell keys
@@ -24,6 +25,9 @@ export interface AdminStats {
   keys: KeyStats[];
   toolTotalsThisPeriod: Array<{ tool: string; count: number }>;
   totalCallsThisPeriod: number;
+  /** Keyless trial calls: in none of the totals above. */
+  trialCallsThisPeriod: number;
+  trialClientsThisPeriod: number;
   x402PaymentsTotal: number;
   x402PaymentsLast30d: number;
 }
@@ -48,7 +52,14 @@ export function collectAdminStats(db: Database.Database, period: string, now = D
   const usageByKey = new Map<string, Array<{ tool: string; count: number }>>();
   const toolTotals = new Map<string, number>();
   let totalCallsThisPeriod = 0;
+  let trialCallsThisPeriod = 0;
+  const trialClients = new Set<string>();
   for (const r of usageRows) {
+    if (r.key_hash.startsWith(TRIAL_PREFIX)) {
+      trialCallsThisPeriod += r.count;
+      if (r.count > 0) trialClients.add(r.key_hash);
+      continue;
+    }
     const arr = usageByKey.get(r.key_hash) ?? [];
     arr.push({ tool: r.tool, count: r.count });
     usageByKey.set(r.key_hash, arr);
@@ -84,6 +95,8 @@ export function collectAdminStats(db: Database.Database, period: string, now = D
     keys,
     toolTotalsThisPeriod,
     totalCallsThisPeriod,
+    trialCallsThisPeriod,
+    trialClientsThisPeriod: trialClients.size,
     x402PaymentsTotal: totalRow.c,
     x402PaymentsLast30d: last30Row.c,
   };

@@ -21,7 +21,7 @@ export const getAccount: ToolDef = {
     totalMarginUsed: z.number(),
     withdrawable: z.number(),
     marginUtilization: z.number(),
-    positions: z.array(z.record(z.any())),
+    positions: z.array(z.record(z.string(), z.any())),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   run: async (args, ctx) => {
