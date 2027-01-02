@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/config.js";
@@ -211,10 +212,16 @@ test("a starting server does that after its configured keys are in the database"
   const own = new Database(path);
   const store = new AlertStore(own);
   for (const s of ["gone", "local", sha("made-up-pro-key")]) store.create(s, "price_move", { coin: "BTC" }, 60);
+  // PORT=0 is raised to 1, which Linux refuses to an ordinary user: take a free port instead.
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as AddressInfo;
+  probe.close();
+  await once(probe, "close");
   const child = spawn(
     process.execPath,
     ["--import", "tsx", "--import", `data:text/javascript,${encodeURIComponent(`globalThis.fetch = async () => { throw new Error("no network"); };`)}`, "src/server-http.ts"],
-    { env: { PATH: process.env.PATH, PORT: "0", HYPERSIGNAL_DB_PATH: path, HYPERSIGNAL_PRO_KEYS: "made-up-pro-key" }, stdio: ["ignore", "ignore", "pipe"] },
+    { env: { PATH: process.env.PATH, PORT: String(port), HYPERSIGNAL_DB_PATH: path, HYPERSIGNAL_PRO_KEYS: "made-up-pro-key" }, stdio: ["ignore", "ignore", "pipe"] },
   );
   const exited = once(child, "exit");
   let output = "";
