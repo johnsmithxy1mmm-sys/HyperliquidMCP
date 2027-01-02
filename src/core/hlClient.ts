@@ -19,6 +19,7 @@ import type {
   SpotMetaAndAssetCtxs,
   OpenOrder,
   OrderStatus,
+  UserRole,
   UserFill,
   Portfolio,
   PredictedFundings,
@@ -231,9 +232,9 @@ export class HyperliquidClient {
   }
 
   /** What kind of account an address is: "user", "agent", "vault", "subAccount" or "missing". */
-  userRole(user: string): Promise<{ role?: string } | null> {
+  userRole(user: string): Promise<UserRole | null> {
     return this.cache.getOrLoad(`role:${user.toLowerCase()}`, TTL.metadata, () =>
-      this.info<{ role?: string } | null>({ type: "userRole", user }, WEIGHT_USER_ROLE),
+      this.info<UserRole | null>({ type: "userRole", user }, WEIGHT_USER_ROLE),
     );
   }
 

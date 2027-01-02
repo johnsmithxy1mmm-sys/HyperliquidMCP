@@ -98,14 +98,15 @@ requires `HL_ENABLE_TRADING=true` + `HL_AGENT_PRIVATE_KEY` (env only) + `confirm
 Every non-reduce-only order, each copy-trade leg and each TWAP plan **as a whole** is capped at `HL_MAX_ORDER_NOTIONAL_USD`
 (default $10,000), which only the operator can raise.
 
-- **Which account.** Set `HL_ACCOUNT_ADDRESS` when the key is an API wallet. A subaccount or vault address works too: the
-  server asks Hyperliquid what kind of account it is, and sends nothing if it cannot tell.
+- **Which account.** When the key is an API wallet, `HL_ACCOUNT_ADDRESS` is required: the account it trades for, or a
+  subaccount or vault of that account. The server checks this with Hyperliquid before sending, and sends nothing if the two
+  do not match or it cannot tell.
 - **Lost answers.** Orders are never sent twice. If the exchange does not confirm one, the server looks it up; if that fails
   too, you get `submission_unknown`: check positions and open orders before repeating it.
 - **Copying.** Positions you opened or added to yourself are left alone and listed in `skipped`, also when the source holds the
   same coin. What copying opened is kept in the local database, so keep that file. `maxLeverage` bounds all positions
   of the account after the copy, your own included. Copy one wallet at a time.
-- **TWAP.** Slices are at least 30 seconds apart. The plan runs while your client stays connected: if it disconnects or the
+- **TWAP.** The cap values the plan at the price when it is scheduled. Slices are at least 30 seconds apart. The plan runs while your client stays connected: if it disconnects or the
   computer sleeps through a slice, the plan stops as `interrupted` and is not resumed.
 
 HIP-3 coins (`xyz:XYZ100`) trade on their builder dex, which keeps its own collateral (enable the unified account
@@ -256,6 +257,7 @@ Point an MCP HTTP client at `https://your-host/mcp` and send `X-API-Key: <key>` 
 - `HL_MAX_ORDER_NOTIONAL_USD` counts a sell at the market price when its limit is lower, and a TWAP plan as a whole.
 - Orders report `fill` (`requestedSz`, `filledSz`, `avgPx`, `resting`); TWAP slices can be `partial` or `unknown`, plans `partial`.
 - Sizes are cut to whole lots, never rounded up. Orders under $10, delisted coins and unknown arguments are refused.
+- An API wallet key without `HL_ACCOUNT_ADDRESS`, or with the address of another account, no longer sends orders.
 - A TWAP stops when the client disconnects, and other local servers on the same database can see and cancel it.
 
 ---

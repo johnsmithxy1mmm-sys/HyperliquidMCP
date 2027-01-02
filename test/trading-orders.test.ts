@@ -11,7 +11,7 @@ import { closePosition } from "../src/tools/trading/closePosition.js";
 import { placeOrder } from "../src/tools/trading/placeOrder.js";
 import { actionHash, formatSize, signL1Action } from "../src/trading/signing.js";
 import { down, restoreFetch, type Body } from "./fake-exchange.js";
-import { AGENT, LIVE, ME, PREVIEW, ok, venue, type Venue } from "./fake-venue.js";
+import { AGENT, LIVE, ME, PREVIEW, WHALE, ok, venue, type Venue } from "./fake-venue.js";
 
 afterEach(restoreFetch);
 
@@ -181,7 +181,7 @@ test("an order that rests on the book is not reported as filled", async () => {
 
 for (const role of [{ role: "subAccount", data: { master: AGENT } }, { role: "vault" }]) {
   test(`an order for a ${role.role} is signed for it and goes to it`, async () => {
-    const v = venue({ accounts: { [ME]: { equity: 10_000, positions: {}, role } } });
+    const v = venue({ accounts: { [ME]: { equity: 10_000, positions: {}, role }, [AGENT]: { equity: 0, positions: {}, role: { role: "user" } } } });
 
     await v.trading.placeOrder(buy("BTC", 0.1), LIVE);
 
@@ -207,7 +207,7 @@ test("no order goes out when the kind of account is not known or cannot trade", 
     [down(), "account_role_unknown"],
   ] as const) {
     const v = venue();
-    v.onInfo = (body) => (body.type === "userRole" ? role : undefined);
+    v.onInfo = (body) => (body.type === "userRole" && body.user === ME ? role : undefined);
 
     await assert.rejects(v.trading.placeOrder(buy("BTC", 0.1), LIVE), code(wanted));
     assert.equal(v.submitted.length, 0);
@@ -283,6 +283,22 @@ test("an order refused for want of a builder approval says how to give it", asyn
   v.onOrder = () => ok({ error: "Builder fee has not been approved." });
 
   await assert.rejects(v.trading.placeOrder(buy("BTC", 0.1), LIVE), code("order_rejected", /hl_approve_builder_fee_guide/));
+});
+
+test("an order is not sent when the key trades for another account than the one it was sized from", async () => {
+  const agentOf = (user: string) => ({ [ME]: { equity: 10_000, positions: {} }, [AGENT]: { equity: 0, positions: {}, role: { role: "agent", data: { user } } } });
+
+  const other = venue({ accounts: agentOf(WHALE) });
+  await assert.rejects(other.trading.placeOrder(buy("BTC", 0.1), LIVE), code("bad_account_address", new RegExp(WHALE)));
+  assert.equal(other.submitted.length, 0);
+
+  const unset = venue({ accounts: agentOf(ME), config: { accountAddress: undefined } });
+  await assert.rejects(unset.trading.placeOrder(buy("BTC", 0.1), LIVE), code("bad_account_address", new RegExp(`HL_ACCOUNT_ADDRESS.*${ME}`)));
+  assert.equal(unset.submitted.length, 0);
+
+  const silent = venue();
+  silent.onInfo = (body) => (body.type === "userRole" && body.user === AGENT ? down() : undefined);
+  await assert.rejects(silent.trading.placeOrder(buy("BTC", 0.1), LIVE), code("account_role_unknown"));
 });
 
 // ---- what an order is worth ---------------------------------------------------

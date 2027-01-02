@@ -120,6 +120,22 @@ test("a slow answer never lets two slices of a plan be in flight together", asyn
   assert.equal(plan.status, "completed");
 });
 
+test("a slice held up does not make the next one follow it at once", async () => {
+  const { v, run } = setup();
+  const sentAt: number[] = [];
+  v.onOrder = async (_order, apply) => {
+    sentAt.push(realNow());
+    if (sentAt.length === 1) await sleep(110);
+    return apply();
+  };
+
+  run(3, 60); // due at 0, 60 and 120; the second can only go at 110
+  await sleep(350);
+
+  assert.equal(sentAt.length, 3);
+  assert.ok(sentAt[2] - sentAt[1] >= 55, `only ${sentAt[2] - sentAt[1]} ms apart`);
+});
+
 // ---- Т10: what was filled ----------------------------------------------------------
 
 test("a slice filled in part shows how much, and the plan is not 'completed'", async () => {
@@ -144,6 +160,17 @@ test("slices nobody confirmed are 'unknown', and three in a row stop the plan", 
   assert.deepEqual(plan.children.map((c) => c.status), ["unknown", "unknown", "unknown", "pending", "pending"]);
   assert.equal(plan.status, "failed");
   assert.equal(v.submitted.length, 3);
+});
+
+test("an accepted slice without a stated fill is 'unknown', not filled whole", async () => {
+  const { v, run } = setup();
+  v.onOrder = () => ({ status: "ok", response: { type: "order" } });
+
+  const plan = run(1, 0);
+  await sleep(50);
+
+  assert.equal(plan.children[0].status, "unknown");
+  assert.equal(plan.status, "partial");
 });
 
 // ---- cancelling ---------------------------------------------------------------------
@@ -205,7 +232,7 @@ const EXCHANGE = `
     let value = [];
     if (body.type === "metaAndAssetCtxs") value = [{ universe: [{ name: "BTC", szDecimals: 5, maxLeverage: 40 }] }, [ctx]];
     if (body.type === "perpDexs") value = [null];
-    if (body.type === "userRole") value = { role: "user" };
+    if (body.type === "userRole") value = body.user === "${ME}" ? { role: "user" } : { role: "agent", data: { user: "${ME}" } };
     if (body.action) {
       process.stderr.write("ORDER-SENT\\n");
       await new Promise((r) => setTimeout(r, 500));

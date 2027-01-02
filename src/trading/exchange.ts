@@ -7,6 +7,7 @@
 import type { Config } from "../config.js";
 import type { HyperliquidClient } from "../core/hlClient.js";
 import { resolveMarket, dexOf, type MarketRow } from "../hl/markets.js";
+import type { UserRole } from "../hl/types.js";
 import { postJson } from "../core/http.js";
 import { ToolError, UpstreamError } from "../core/errors.js";
 import { isAddress, num, round } from "../core/format.js";
@@ -340,31 +341,56 @@ export class TradingService {
   }
 
   /**
-   * The vaultAddress an action must carry to reach the trading account: orders
-   * signed without it go to the signer's main account, wherever they were sized.
+   * The vaultAddress an action must carry to reach the trading account. Without
+   * one an action goes to the account the key trades for, so that has to be the
+   * account everything was sized from: otherwise positions never show up in what
+   * is read, and every repeat adds to them.
    */
   private async vaultAddress(): Promise<string | null> {
-    const account = this.tradingAccount()?.toLowerCase();
-    if (!this.config.accountAddress || !account || account === addressForKey(this.config.agentPrivateKey as string).toLowerCase()) return null;
-    let role: string | undefined;
+    const signer = addressForKey(this.config.agentPrivateKey as string).toLowerCase();
+    const account = (this.tradingAccount() ?? signer).toLowerCase();
+    const wrong = (message: string): ToolError => new ToolError("bad_account_address", `${message} Nothing was sent.`);
+    const [key, own] = await Promise.all([this.roleOf(signer), account === signer ? null : this.roleOf(account)]);
+    const master = key.role === "agent" ? key.data?.user?.toLowerCase() : signer;
+    if (!master) throw this.roleUnknown();
+    if (!own) {
+      if (master === account) return null;
+      throw wrong(`HL_AGENT_PRIVATE_KEY is an API wallet: set HL_ACCOUNT_ADDRESS to the account it trades for, ${master}.`);
+    }
+    switch (own.role) {
+      case "user":
+        if (master === account) return null;
+        throw wrong(`HL_ACCOUNT_ADDRESS is ${account}, but HL_AGENT_PRIVATE_KEY trades for ${master}.`);
+      case "subAccount":
+        if (own.data?.master && own.data.master.toLowerCase() !== master) {
+          throw wrong(`HL_ACCOUNT_ADDRESS is a subaccount of ${own.data.master}, but HL_AGENT_PRIVATE_KEY trades for ${master}.`);
+        }
+        return account;
+      case "vault":
+        return account;
+      case "agent":
+        throw wrong("HL_ACCOUNT_ADDRESS is an API wallet, which only signs. Set it to the account the wallet trades for.");
+      case "missing":
+        throw wrong("HL_ACCOUNT_ADDRESS is not an account Hyperliquid knows. Check the address and HL_NETWORK.");
+      default:
+        throw this.roleUnknown();
+    }
+  }
+
+  private async roleOf(address: string): Promise<UserRole> {
     try {
-      role = (await this.hl.userRole(account))?.role;
+      const role = await this.hl.userRole(address);
+      if (typeof role?.role === "string") return role;
     } catch (err) {
       log.warn("account role not read", { err: String(err) });
     }
-    if (role === "user") return null;
-    if (role === "vault" || role === "subAccount") return account;
-    if (role === "agent" || role === "missing") {
-      throw new ToolError(
-        "bad_account_address",
-        role === "agent"
-          ? "HL_ACCOUNT_ADDRESS is an API wallet, which only signs. Set it to the account the wallet trades for."
-          : "HL_ACCOUNT_ADDRESS is not an account Hyperliquid knows. Check the address and HL_NETWORK.",
-      );
-    }
-    throw new ToolError(
+    throw this.roleUnknown();
+  }
+
+  private roleUnknown(): ToolError {
+    return new ToolError(
       "account_role_unknown",
-      "Hyperliquid did not say whether HL_ACCOUNT_ADDRESS is a main account, a subaccount or a vault, so nothing was sent. Try again.",
+      "Hyperliquid did not say what kind of account HL_ACCOUNT_ADDRESS is or whom HL_AGENT_PRIVATE_KEY trades for, so nothing was sent. Try again.",
     );
   }
 

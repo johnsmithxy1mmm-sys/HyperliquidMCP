@@ -99,7 +99,7 @@ export function venue(options: Options = {}): Venue {
         const total = String(v.accounts[user]?.spotUsdc ?? 0);
         return { balances: [{ coin: "USDC", token: 0, total, hold: "0", entryNtl: "0" }], tokenToAvailableAfterMaintenance: [[0, total]] };
       }
-      case "userRole": return v.accounts[user]?.role ?? { role: "user" };
+      case "userRole": return v.accounts[user]?.role ?? (user === AGENT ? { role: "agent", data: { user: ME } } : { role: "user" });
       case "orderStatus": return statuses.get(String(body.oid)) ?? { status: "unknownOid" };
       default: throw new Error(`unexpected Info request ${String(body.type)}`);
     }

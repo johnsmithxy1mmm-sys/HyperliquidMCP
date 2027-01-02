@@ -136,10 +136,11 @@ export const twapOrder: ToolDef = {
   },
 };
 
-type SkipReason = "not_opened_by_copying" | "delisted" | "below_minimum";
+type SkipReason = "not_opened_by_copying" | "unconfirmed" | "delisted" | "below_minimum";
 
 const SKIP_TEXT: Record<SkipReason, string> = {
   not_opened_by_copying: "not opened by copying, or changed by hand since",
+  unconfirmed: "its last order was not confirmed and may still fill: try again in a minute",
   delisted: "delisted",
   below_minimum: `under the exchange's $${MIN_ORDER_USD} minimum or one lot`,
 };
@@ -159,13 +160,16 @@ function planCopy(args: {
   scale: number;
   markets: Map<string, MarketRow>;
   isCopied: (p: NormalizedPosition) => boolean;
+  awaitsOrder: (coin: string, szi: number) => boolean;
 }): CopyPlan {
   const { markets, scale } = args;
   const wanted = openPositions(args.source);
   const held = openPositions(args.mine);
   const skipped = new Map<string, SkipReason>();
   for (const p of held) if (!args.isCopied(p)) skipped.set(p.coin, "not_opened_by_copying");
+  const size = new Map(held.map((p) => [p.coin, p.szi]));
   for (const p of [...wanted, ...held]) {
+    if (!skipped.has(p.coin) && args.awaitsOrder(p.coin, size.get(p.coin) ?? 0)) skipped.set(p.coin, "unconfirmed");
     if (!skipped.has(p.coin) && markets.get(p.coin)?.isDelisted !== false) skipped.set(p.coin, "delisted");
   }
 
@@ -200,12 +204,12 @@ async function submitCopy(
   room: number,
 ): Promise<Array<Record<string, unknown>>> {
   const results: Array<Record<string, unknown>> = [];
-  const remember = (coin: string, szi: number): void => {
-    // The order has been answered by now: a failed write must not turn it into an error.
+  const remember = (write: () => void): void => {
+    // The order is out by now: a failed write must not turn it into an error.
     try {
-      copied.set(ledgerKey, coin, szi);
+      write();
     } catch (err) {
-      log.warn("copied position not recorded", { coin, err: String(err) });
+      log.warn("copied position not recorded", { err: String(err) });
     }
   };
   let left = room;
@@ -226,23 +230,28 @@ async function submitCopy(
         { confirm: true, dryRun: false },
       );
       if (res.mode !== "submitted") {
-        remember(o.coin, o.currentSzi);
+        remember(() => copied.set(ledgerKey, o.coin, o.currentSzi));
         results.push({ ...leg, mode: res.mode, reason: res.reason });
         continue;
       }
       const filledSz = res.fill?.filledSz ?? null;
       if (filledSz === null) {
         left -= Math.max(0, change);
+        results.push({ ...leg, filledSz, mode: "unknown", reason: "The exchange took the order but did not say how much it filled." });
       } else {
         const now = round(o.currentSzi + (o.isBuy ? filledSz : -filledSz), 8);
-        remember(o.coin, now);
+        remember(() => copied.set(ledgerKey, o.coin, now));
         left -= exposureChange({ ...o, desiredSzi: now });
+        results.push({ ...leg, filledSz, mode: filledSz < o.size ? "partial" : "submitted" });
       }
-      results.push({ ...leg, filledSz, mode: filledSz !== null && filledSz < o.size ? "partial" : "submitted" });
     } catch (err) {
       const unknown = err instanceof ToolError && err.code === "submission_unknown";
-      if (unknown) left -= Math.max(0, change);
-      else remember(o.coin, o.currentSzi);
+      if (unknown) {
+        left -= Math.max(0, change);
+        remember(() => copied.awaitOrder(ledgerKey, o.coin, o.currentSzi));
+      } else {
+        remember(() => copied.set(ledgerKey, o.coin, o.currentSzi));
+      }
       results.push({ ...leg, mode: unknown ? "unknown" : "error", reason: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -298,23 +307,26 @@ async function copyOnce(
 
   const ledgerKey = `${ctx.config.network}:${account}`;
   const isCopied = (p: NormalizedPosition): boolean => execution.copied.owns(ledgerKey, p.coin, p.szi);
+  const awaitsOrder = (coin: string, szi: number): boolean => execution.copied.awaitsOrder(ledgerKey, coin, szi);
   if (live) {
-    // What was closed or reduced by hand is not copying's to grow back into.
+    // What was closed or reduced by hand is not copying's to grow back into,
+    // and a position once mixed with the owner's stays theirs.
     const held = new Map(openPositions(mine).map((p) => [p.coin, p]));
     for (const coin of execution.copied.coins(ledgerKey)) {
       const p = held.get(coin);
-      if (!p) execution.copied.set(ledgerKey, coin, 0);
-      else if (isCopied(p)) execution.copied.set(ledgerKey, coin, p.szi);
+      if (awaitsOrder(coin, p?.szi ?? 0)) continue;
+      execution.copied.set(ledgerKey, coin, p && isCopied(p) ? p.szi : 0);
     }
   }
   const { orders, skipped } = planCopy({
-    source, mine, myEquity, scale: args.scale, markets: new Map(rows.map((m) => [m.coin, m])), isCopied,
+    source, mine, myEquity, scale: args.scale, markets: new Map(rows.map((m) => [m.coin, m])), isCopied, awaitsOrder,
   });
 
   // Checked before anything is signed: what the account holds afterwards, the
   // owner's own positions included. A copy that only shrinks it always passes.
-  // Collateral in spot backs the positions of every dex, so those count too.
-  const whole = mine && account && mine.mode !== "standard" ? await accountEquityFor(ctx.hl, account, "all") : mine;
+  // Every dex counts; they are read only when something opens, so that an unwind does not depend on them.
+  const opens = orders.some((o) => exposureChange(o) > 0);
+  const whole = mine && account && opens ? await accountEquityFor(ctx.hl, account, "all") : mine;
   const exposure = openPositions(whole).reduce((a, p) => a + Math.abs(p.positionValueUsd), 0);
   const added = orders.reduce((a, o) => a + exposureChange(o), 0);
   const capUsd = Math.max(myEquity, whole?.equity ?? 0) * maxLeverage;

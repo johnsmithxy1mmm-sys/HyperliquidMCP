@@ -22,7 +22,7 @@ import { log } from "./logger.js";
 import { BACKGROUND_LANE, callsSettled, runInCall } from "./core/callContext.js";
 
 /** How long a stopping server waits for orders on their way; a lost answer is looked up for most of this. */
-const STOP_GRACE_MS = 40_000;
+const STOP_GRACE_MS = 90_000;
 
 /** Desktop clients start the server in "/", where the default ./data cannot be created: the database goes home then. */
 function withWritableDb(config: Config): Config {

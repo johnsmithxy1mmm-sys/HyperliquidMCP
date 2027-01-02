@@ -2353,6 +2353,7 @@ function hip3Hl(extra: Record<string, unknown> = {}) {
     perpDexs: async () => [null, { name: "xyz" }],
     userAbstraction: async () => "default",
     forgetAccount: () => undefined,
+    userRole: async () => ({ role: "user" }),
     ...extra,
   } as unknown as HyperliquidClient;
 }

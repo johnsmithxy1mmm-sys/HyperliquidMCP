@@ -62,7 +62,7 @@ const MAX_CONSECUTIVE_CHILD_ERRORS = 3;
 /** A slice later than this was held up by a sleeping machine, not by a slow answer: the plan stops. */
 const MAX_SLICE_DELAY_MS = 30_000;
 const LATE_NOTE =
-  "A slice came due more than 30 s late (the computer slept?), so the plan stopped: the slices left were timed for another market. " +
+  "A slice came due more than 30 s late (the computer slept, or the exchange took that long to answer), so the plan stopped: the slices left were timed for another market. " +
   "Check positions before starting a new one.";
 
 /** A live plan of this process. */
@@ -72,6 +72,8 @@ interface Run {
   children: ChildOrder[];
   next: number;
   errors: number;
+  /** When the last slice went out. */
+  sentAt: number;
   timer?: NodeJS.Timeout;
 }
 
@@ -204,7 +206,7 @@ export class ExecutionRunner {
     if (!args.live) return plan;
 
     const { coin, isBuy, reduceOnly } = args;
-    const run: Run = { plan, order: { coin, isBuy, reduceOnly }, children: args.children, next: 0, errors: 0 };
+    const run: Run = { plan, order: { coin, isBuy, reduceOnly }, children: args.children, next: 0, errors: 0, sentAt: 0 };
     this.runs.set(id, run);
     this.arm(run);
     return plan;
@@ -212,7 +214,10 @@ export class ExecutionRunner {
 
   /** One timer at a time: after a sleep a timer per slice would fire them all at once. */
   private arm(run: Run): void {
-    const due = run.plan.createdAt + run.children[run.next].atOffsetMs;
+    const offset = run.children[run.next].atOffsetMs;
+    const gap = run.next > 0 ? offset - run.children[run.next - 1].atOffsetMs : 0;
+    // A slice held up by a slow answer pushes the next one back: their distance is a limit, not a wish.
+    const due = Math.max(run.plan.createdAt + offset, run.sentAt + gap);
     // Deliberately NOT unref'd: an unref'd timer lets the process exit with
     // child orders still pending. server-stdio stops the plans when the client leaves.
     run.timer = setTimeout(() => {
@@ -235,6 +240,7 @@ export class ExecutionRunner {
       return;
     }
     const child = children[run.next++];
+    run.sentAt = Date.now();
     const slot = plan.children.find((s) => s.index === child.index) as ChildResult;
     // Saved before looking for a cancel: whoever cancels sees this slice as sent, or stops it.
     slot.status = "sending";
@@ -272,8 +278,10 @@ export class ExecutionRunner {
     try {
       const res = await this.trading.placeOrder({ ...order, sz, tif: "Ioc" }, { confirm: true, dryRun: false });
       if (res.mode !== "submitted") return { status: "error", detail: res.reason };
-      const filledSz = res.fill?.filledSz ?? undefined;
-      return { status: filledSz !== undefined && filledSz < sz ? "partial" : "submitted", ...(filledSz === undefined ? {} : { filledSz }) };
+      if (!res.fill) return { status: "submitted" };
+      const { filledSz } = res.fill;
+      if (filledSz === null) return { status: "unknown", detail: "The exchange took the order but did not say how much it filled." };
+      return { status: filledSz < sz ? "partial" : "submitted", filledSz };
     } catch (err) {
       const unknown = err instanceof ToolError && err.code === "submission_unknown";
       return { status: unknown ? "unknown" : "error", detail: err instanceof Error ? err.message : String(err) };

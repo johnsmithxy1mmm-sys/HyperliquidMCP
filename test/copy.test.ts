@@ -138,6 +138,20 @@ test("a copied position the owner added to by hand is left alone; one they reduc
   assert.deepEqual(res.skipped.map((s) => s.coin), ["BTC"]);
 });
 
+test("a position once seen with the owner's size in it stays theirs when they reduce it", async () => {
+  const { v, copy, held } = setup({ accounts: pair({}, { BTC: 1 }) });
+  await copy();
+  held().BTC = 0.3; // 0.2 of it bought by hand
+  await copy();
+  held().BTC = 0.08;
+  v.accounts[WHALE].positions = {};
+  v.hl.forgetAccount(WHALE);
+
+  await copy();
+
+  assert.equal(held().BTC, 0.08);
+});
+
 test("what was copied is remembered after a restart", async () => {
   const db = new BetterSqlite3(":memory:");
   const first = setup({ accounts: pair({}, { BTC: 1 }) }, db);
@@ -226,6 +240,12 @@ test("maxLeverage counts a unified account's positions on the builder dexes", as
   await assert.rejects(copy(), code("risk_limit_exceeded"));
 });
 
+test("maxLeverage counts the builder dexes of a standard account too", async () => {
+  const { copy } = setup({ dexs: ["xyz"], accounts: pair({ "xyz:AAA": 280 }, { BTC: 1 }) });
+
+  await assert.rejects(copy(), code("risk_limit_exceeded"));
+});
+
 test("a copy that only shrinks goes through above maxLeverage", async () => {
   const { v, copy, held } = setup({ accounts: pair({}, { BTC: 8 }), config: { maxOrderNotionalUsd: 100_000 } });
   await copy({ maxLeverage: 5 }); // $40k on $10k
@@ -291,6 +311,25 @@ test("a leg nobody confirmed is unknown, and the next copy neither repeats nor d
   assert.match(res.summary, /unknown|not confirmed/i);
   assert.equal(again.alreadyInSync, true);
   assert.equal(held().BTC, 0);
+});
+
+test("a leg that lands after the copy gave up on it is not sent a second time, and stays copying's", async () => {
+  const { v, copy, held } = setup({ accounts: pair({}, { BTC: 1 }) });
+  let land = (): unknown => undefined;
+  v.onOrder = (_order, apply) => { land = apply; return down(); };
+
+  await copy();
+  const meanwhile = await copy(); // the account still looks flat
+  land();
+  v.onOrder = undefined;
+  v.accounts[WHALE].positions = {};
+  v.hl.forgetAccount(WHALE);
+  v.hl.forgetAccount(ME);
+  await copy();
+
+  assert.deepEqual(meanwhile.skipped.map((s) => [s.coin, s.reason]), [["BTC", "unconfirmed"]]);
+  assert.equal(held().BTC, 0);
+  assert.equal(v.submitted.length, 2); // the lost one, and the one that closed it
 });
 
 test("a copy whose every leg was refused is failed, not submitted", async () => {

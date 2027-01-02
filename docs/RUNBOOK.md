@@ -407,6 +407,7 @@ fly apps restart hypersmash
    $env:HL_NETWORK="testnet"
    $env:HL_ENABLE_TRADING="true"
    $env:HL_AGENT_PRIVATE_KEY="0x...тестнетный агент-ключ"
+   $env:HL_ACCOUNT_ADDRESS="0x...ваш основной адрес, для которого создан агент"
    $env:HL_BUILDER_ADDRESS="0xВашBuilder"
    node dist/server-stdio.js
    ```
