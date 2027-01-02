@@ -1393,10 +1393,15 @@ test("a deploy with both key env vars empty does not revoke every bootstrap key"
 
 test("hyperliquid client charges the documented info request weights", async () => {
   const charged: number[] = [];
-  const realAcquire = RateLimiter.prototype.acquire;
+  let surcharge = 0;
+  const { acquire: realAcquire, charge: realCharge } = RateLimiter.prototype;
   const realFetch = globalThis.fetch;
-  RateLimiter.prototype.acquire = async function (weight?: number) {
+  RateLimiter.prototype.acquire = async function (weight?: number, hold = 0) {
     charged.push(weight ?? 1);
+    surcharge += hold;
+  };
+  RateLimiter.prototype.charge = (weight: number) => {
+    surcharge += weight;
   };
   globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
     const body = JSON.parse(String(init?.body));
@@ -1410,12 +1415,13 @@ test("hyperliquid client charges the documented info request weights", async () 
     await hl.metaAndAssetCtxs();
     await hl.userFillsByTime("0xabc", 0, 1);
   } finally {
-    RateLimiter.prototype.acquire = realAcquire;
+    Object.assign(RateLimiter.prototype, { acquire: realAcquire, charge: realCharge });
     globalThis.fetch = realFetch;
   }
 
   // Hyperliquid docs: most info requests weigh 20; fill endpoints add 1 per 20 items returned.
-  assert.deepEqual(charged, [20, 20, 2]);
+  assert.deepEqual(charged, [20, 20]);
+  assert.equal(surcharge, 2);
 });
 
 test("a paid hl_smart_money_score call does not make the daily calibration sample skip", async () => {
@@ -1678,7 +1684,7 @@ test("fundingHistory pages past Hyperliquid's 500-entry response cap", async () 
     }
     return new Response(JSON.stringify(entries), { status: 200 });
   }) as typeof fetch;
-  let history: unknown[] = [];
+  let history: { entries: unknown[]; truncated: boolean };
   try {
     const hl = new HyperliquidClient({
       infoBaseUrl: "http://hl.test/info", requestTimeoutMs: 1000, maxRetries: 0, rateWeightPerMin: 100_000,
@@ -1688,7 +1694,8 @@ test("fundingHistory pages past Hyperliquid's 500-entry response cap", async () 
     globalThis.fetch = realFetch;
   }
 
-  assert.equal(history.length, 720);
+  assert.equal(history.entries.length, 720);
+  assert.equal(history.truncated, false);
 });
 
 test("hl_trader_report flags history cut at Hyperliquid's 10,000 most recent fills", async () => {
@@ -1717,13 +1724,13 @@ test("hl_hip3_analytics lists the builder dexs it did not scan", async () => {
   assert.deepEqual((data as { dexsNotScanned: string[] }).dexsNotScanned, ["dex10", "dex11"]);
 });
 
-test("Polymarket markets are fetched by 24h volume across several pages, not the first 500 returned", async () => {
+test("Polymarket markets are fetched by 24h volume across several pages of 100, all Gamma returns at a time", async () => {
   const urls: string[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (url: unknown) => {
     urls.push(String(url));
     const offset = Number(new URL(String(url)).searchParams.get("offset") ?? 0);
-    const page = offset < 1000 ? Array.from({ length: 500 }, (_, i) => ({
+    const page = offset < 200 ? Array.from({ length: 100 }, (_, i) => ({
       question: `Q${offset + i}`, slug: `s${offset + i}`, outcomes: '["Yes","No"]', outcomePrices: '["0.5","0.5"]',
     })) : [];
     return new Response(JSON.stringify(page), { status: 200 });
@@ -1733,13 +1740,13 @@ test("Polymarket markets are fetched by 24h volume across several pages, not the
     const client = new PolymarketClient({
       polymarket: { gammaUrl: "http://gamma.test" }, requestTimeoutMs: 1000,
     } as unknown as Config);
-    markets = await client.activeMarkets();
+    ({ markets } = await client.activeMarkets());
   } finally {
     globalThis.fetch = realFetch;
   }
 
   assert.ok(urls.every((u) => u.includes("order=volume24hr") && u.includes("ascending=false")));
-  assert.equal(markets.length, 1000);
+  assert.equal(markets.length, 200);
 });
 
 test("hl_vault_screener does not read a withdrawal as a drawdown", async () => {
@@ -2341,6 +2348,7 @@ function hip3Hl(extra: Record<string, unknown> = {}) {
     metaAndAssetCtxsForDex: async (dex: string) =>
       dex === "xyz" ? [{ universe: [{ name: "xyz:XYZ100", szDecimals: 4, maxLeverage: 20 }] }, [ctxRow("29800")]] : [{ universe: [] }, []],
     perpDexs: async () => [null, { name: "xyz" }],
+    userAbstraction: async () => "default",
     ...extra,
   } as unknown as HyperliquidClient;
 }

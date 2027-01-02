@@ -50,28 +50,44 @@ export function probBelowAtExpiry(S: number, K: number, tYears: number, sigma: n
   return clamp01(1 - probAboveAtExpiry(S, K, tYears, sigma, drift));
 }
 
-/**
- * P(price touches K at ANY time before T) — one-touch upper barrier, driftless
- * (reflection principle): 2·Φ(−|ln(K/S)|/(σ√T)). For "reach/hit by date" markets.
- */
-export function probTouchAbove(S: number, K: number, tYears: number, sigma: number): number {
-  if (!(S > 0) || !(K > 0)) return 0;
-  if (S >= K) return 1;
-  if (tYears <= 0 || sigma <= 0) return 0;
-  const b = Math.log(K / S); // > 0
-  return clamp01(2 * normCdf(-b / (sigma * Math.sqrt(tYears))));
+/** N(−z)/φ(z), the normal tail over its density, for z ≥ 1 (continued fraction). */
+function tailOverDensity(z: number): number {
+  let f = z;
+  for (let k = 100; k > 0; k--) f = z + k / f;
+  return 1 / f;
 }
 
 /**
- * P(price touches K at ANY time before T) — one-touch LOWER barrier, driftless.
- * Symmetric to probTouchAbove: 2·Φ(−ln(S/K)/(σ√T)) for S > K.
+ * P(a log-price drifting by `mu` a year climbs `b` > 0 before T):
+ * N((−b+μT)/(σ√T)) + e^(2μb/σ²)·N((−b−μT)/(σ√T)).
  */
-export function probTouchBelow(S: number, K: number, tYears: number, sigma: number): number {
+function probHit(b: number, mu: number, tYears: number, sigma: number): number {
+  const sd = sigma * Math.sqrt(tYears);
+  const near = (b - mu * tYears) / sd;
+  const far = (b + mu * tYears) / sd;
+  // The exponent overflows at low volatility while its normal tail is 0. Their
+  // product is φ(near)·N(−far)/φ(far), which does not.
+  const reflected =
+    far >= 1
+      ? (Math.exp((-near * near) / 2) / Math.sqrt(2 * Math.PI)) * tailOverDensity(far)
+      : Math.exp(2 * (mu / sigma) * (b / sigma)) * normCdf(-far);
+  return clamp01(normCdf(-near) + reflected);
+}
+
+/** P(price touches K at ANY time before T), K above the price. For "reach/hit by date" markets. */
+export function probTouchAbove(S: number, K: number, tYears: number, sigma: number, drift = 0): number {
+  if (!(S > 0) || !(K > 0)) return 0;
+  if (S >= K) return 1;
+  if (tYears <= 0 || sigma <= 0) return 0;
+  return probHit(Math.log(K / S), drift - (sigma * sigma) / 2, tYears, sigma);
+}
+
+/** P(price touches K at ANY time before T), K below the price: the mirror image of probTouchAbove. */
+export function probTouchBelow(S: number, K: number, tYears: number, sigma: number, drift = 0): number {
   if (!(S > 0) || !(K > 0)) return 0;
   if (S <= K) return 1;
   if (tYears <= 0 || sigma <= 0) return 0;
-  const b = Math.log(S / K); // > 0
-  return clamp01(2 * normCdf(-b / (sigma * Math.sqrt(tYears))));
+  return probHit(Math.log(S / K), (sigma * sigma) / 2 - drift, tYears, sigma);
 }
 
 /** Hyperliquid-implied probability of a parsed threshold event ("Yes" side). */
@@ -87,9 +103,9 @@ export function impliedProbForMode(
     case "below":
       return probBelowAtExpiry(S, K, tYears, sigma, drift);
     case "touch":
-      return probTouchAbove(S, K, tYears, sigma);
+      return probTouchAbove(S, K, tYears, sigma, drift);
     case "touch_below":
-      return probTouchBelow(S, K, tYears, sigma);
+      return probTouchBelow(S, K, tYears, sigma, drift);
     case "above":
     default:
       return probAboveAtExpiry(S, K, tYears, sigma, drift);

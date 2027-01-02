@@ -19,8 +19,11 @@ import type { ExecutionRunner } from "../execution/runner.js";
 import type { TelegramBot } from "../telegram/bot.js";
 import type { WebhookSender } from "../webhook/webhooks.js";
 import type { SettlementResponse } from "../billing/x402.js";
+import type { KeyDataCounts } from "../billing/keyData.js";
 import { FREE_KEY_STEP } from "../billing/tiers.js";
 import { ToolError } from "../core/errors.js";
+import { cancelled, runInCall, tracked, type CallContext } from "../core/callContext.js";
+import { ipBucket } from "../core/clientIp.js";
 import { randomBytes } from "node:crypto";
 import { log } from "../logger.js";
 
@@ -45,8 +48,14 @@ export interface Charge {
 export interface BillingLike {
   /** Premium calls a month served without a key; 0 = none. */
   readonly trialCalls?: number;
-  issueFreeKey(fingerprint: string): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean };
+  issueFreeKey(
+    fingerprint: string,
+    now?: number,
+    opts?: { presentedKeyHash?: string; network?: string },
+  ): { rawKey: string; monthlyPremiumCalls: number; reissued: boolean; carriedOver: KeyDataCounts | null };
   freeKeyUsage(fingerprint: string): number | null;
+  /** Notes an uncounted call, so that its key does not count as idle. */
+  markKeyUsed?(keyHash: string): void;
   assertProPurchasable(subject: string): void;
   planProPurchase(subject: string): {
     rawKey?: string;
@@ -120,6 +129,8 @@ export interface ToolDef {
    * a call that would then be refused for lack of identity.
    */
   requiresSubject?: boolean;
+  /** A premium tool that neither checks nor uses up the key's quota: it only manages what the key already owns. */
+  unmetered?: boolean;
   /** Registered in local stdio mode only, never on the remote HTTP server. */
   localOnly?: boolean;
   /** Registered on the remote HTTP server only (it needs billing and x402). */
@@ -157,6 +168,7 @@ export interface ToolDef {
  */
 function describeFor(def: ToolDef, ctx: ToolContext): string {
   if (def.tier !== "premium" || ctx.mode !== "http") return def.description;
+  if (def.unmetered) return `[Needs the API key that owns the alerts; not counted, works after it expires or runs out] ${def.description}`;
   const access =
     trialEligible(def) && ctx.billing?.trialCalls
       ? `${ctx.billing.trialCalls} trial calls a month without a key, then call hl_request_free_key for a free key, `
@@ -167,6 +179,14 @@ function describeFor(def: ToolDef, ctx: ToolContext): string {
 /** A keyless caller may try what only reads and belongs to nobody. */
 function trialEligible(def: ToolDef): boolean {
   return def.tier === "premium" && def.annotations.readOnlyHint === true && !def.requiresSubject && !def.payOnly;
+}
+
+/** One queue lane per client: its key, or without one its network. */
+function callContextFor(def: ToolDef, ctx: ToolContext, signal?: AbortSignal): CallContext {
+  const lane =
+    ctx.subject && ctx.subject !== "anon" ? ctx.subject : ctx.clientIp ? ipBucket(ctx.clientIp) : "local";
+  // An order, and the slices a TWAP sends later, must not depend on the client staying connected.
+  return def.tier === "trading" ? { lane } : { lane, signal };
 }
 
 /** Register a single tool onto the server, wrapping billing + error handling. */
@@ -184,7 +204,7 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
       annotations: { title: def.title, ...def.annotations },
     },
     // The SDK validates args against inputSchema before calling us.
-    async (args: Record<string, unknown>, extra?: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
+    tracked(async (args: Record<string, unknown>, extra?: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
       let charge: Charge | undefined;
       let undo: (() => void) | undefined;
       let reference: string | undefined;
@@ -209,17 +229,20 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
         if (def.payOnly) {
           def.payOnly.precheck?.(ctx);
           charge = await ctx.authorize(def.name, { priceUsdc: def.payOnly.priceUsdc(ctx), payment });
-        } else if (def.tier === "premium") {
+        } else if (def.tier === "premium" && !def.unmetered) {
           charge = await ctx.authorize(def.name, { payment, trialEligible: trialEligible(def) });
+        } else if (def.unmetered) {
+          ctx.billing?.markKeyUsed?.(ctx.subject); // before run: reading events marks them delivered
         }
-        const { summary, data, onDelivered, onUndelivered, reference: ref } = await def.run(args ?? {}, ctx);
+        const { summary, data, onDelivered, onUndelivered, reference: ref } = await runInCall(
+          callContextFor(def, ctx, extra?.signal),
+          () => def.run(args ?? {}, ctx),
+        );
         undo = onUndelivered;
         reference = ref;
         // The SDK drops the response of a cancelled or disconnected request, so
         // charging for it would take money for a result nobody receives.
-        if (extra?.signal?.aborted) {
-          throw new ToolError("cancelled", "The request was cancelled before its result was delivered; not charged.");
-        }
+        if (extra?.signal?.aborted) throw cancelled();
         // Checked before settling: a client that validates would drop this answer
         // after paying for it.
         const valid = def.outputSchema && z.object(def.outputSchema).safeParse(data);
@@ -261,7 +284,7 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
         undo?.();
         return toErrorResult(err, def.name);
       }
-    },
+    }),
   );
 }
 

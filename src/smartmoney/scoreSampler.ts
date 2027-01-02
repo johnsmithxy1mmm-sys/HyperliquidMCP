@@ -10,25 +10,21 @@
  * Design constraints this respects:
  *   - Only server-selected cohorts enter the sample (same rule the tool
  *     enforces), so the published calibration figure stays unsteerable.
- *   - One wallet at a time with pauses. The Hyperliquid weight budget is shared
- *     and FIFO, so walking 60 wallets in one burst would queue ahead of live
- *     requests and add minutes of latency to paying calls.
+ *   - One wallet at a time with pauses. The Hyperliquid weight budget is shared,
+ *     so walking 60 wallets in one burst would leave little of it to live
+ *     requests for minutes.
  *   - Idempotent per UTC day: a restart loop must not re-walk the cohort.
  *   - Never throws. A failed sample is a missed data point, not an outage.
  */
 import type { ToolContext } from "../tools/registry.js";
 import { COHORT_COLLECTING, resolveCohort } from "../hl/cohort.js";
+import { envNum } from "../core/env.js";
 import { ToolError } from "../core/errors.js";
 import { analyzeCohort } from "./analyze.js";
 import { latestPnl } from "./calibration.js";
 import { scoreTrader } from "./score.js";
 import { SCORE_HORIZON_DAYS } from "../store/scoreStore.js";
 import { log } from "../logger.js";
-
-function envNum(name: string, def: number): number {
-  const v = Number(process.env[name]);
-  return Number.isFinite(v) && v > 0 ? v : def;
-}
 
 function envFlag(name: string, def: boolean): boolean {
   const raw = (process.env[name] ?? "").trim().toLowerCase();
@@ -79,8 +75,8 @@ export class ScoreSampler {
       log.info("score sampler disabled (HL_SCORE_SAMPLE_ENABLED=false)");
       return;
     }
-    const periodMs = Math.max(3_600_000, envNum("HL_SCORE_SAMPLE_INTERVAL_HOURS", 24) * 3_600_000);
-    const firstDelayMs = Math.max(60_000, envNum("HL_SCORE_SAMPLE_DELAY_SEC", 300) * 1_000);
+    const periodMs = envNum("HL_SCORE_SAMPLE_INTERVAL_HOURS") * 3_600_000;
+    const firstDelayMs = envNum("HL_SCORE_SAMPLE_DELAY_SEC") * 1_000;
 
     this.kick(firstDelayMs);
 
@@ -114,7 +110,7 @@ export class ScoreSampler {
         return { sampled: 0, skipped: true, reason: "already_sampled_today" };
       }
 
-      const size = Math.max(1, Math.floor(envNum("HL_SCORE_SAMPLE_SIZE", 60)));
+      const size = Math.floor(envNum("HL_SCORE_SAMPLE_SIZE"));
       // `undefined` cohort arg => server-selected source only (auto /
       // env). Passing addresses here would defeat the very rule that
       // keeps the published calibration honest.
@@ -126,7 +122,7 @@ export class ScoreSampler {
       let sampled = 0;
       for (const [i, address] of cohort.addresses.entries()) {
         if (i > 0 && this.pauseMs > 0) await sleep(this.pauseMs);
-        for (const p of await analyzeCohort(this.ctx, [address], LOOKBACK_DAYS)) {
+        for (const p of (await analyzeCohort(this.ctx, [address], LOOKBACK_DAYS)).loaded) {
           this.ctx.store.scores.saveProfile(p, LOOKBACK_DAYS);
           const s = scoreTrader(p);
           const allTimePnl = await this.allTimePnl(address);

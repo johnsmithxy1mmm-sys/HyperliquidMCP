@@ -23,21 +23,15 @@ Fly.io собирает Docker-образ на своих серверах (`--r
 
 ---
 
-## ЭТАП 1. Довезти v1.0.0 в GitHub (5 мин)
+## ЭТАП 1. Получить код (5 мин)
 
-**1.1** 💻 Распакуйте присланный `HyperliquidMCP-v1.0.0.zip` в новую папку и запушьте:
+**1.1** 💻 Склонируйте репозиторий:
 ```powershell
-Expand-Archive $HOME\Downloads\HyperliquidMCP-v1.0.0.zip -DestinationPath $HOME\HyperliquidMCP-v1
+git clone https://github.com/johnsmithxy1mmm-sys/HyperliquidMCP.git $HOME\HyperliquidMCP-v1
 cd $HOME\HyperliquidMCP-v1
-git remote set-url origin https://github.com/johnsmithxy1mmm-sys/HyperliquidMCP.git
-git push -u origin main
 ```
-> Комментарий: внутри архива уже полный `.git` с историей, включающей ваши
-> прошлые пуши, поэтому push пройдёт fast-forward, без `--force`. Если git
-> спросит логин — используйте Personal Access Token (как в прошлый раз).
 
-**✅ Контроль:** на `github.com/johnsmithxy1mmm-sys/HyperliquidMCP` последний
-коммит — «v1.0.0: final pre-launch polish…».
+**✅ Контроль:** в `package.json` стоит `"version": "1.18.0"`.
 
 ---
 
@@ -48,11 +42,13 @@ git push -u origin main
 
 **2.1** 💻 API-ключи клиентов (это ваш «товар»; сделайте 3 Pro и 2 Free про запас):
 ```powershell
-node -e "for(let i=0;i<5;i++)console.log(require('crypto').randomBytes(24).toString('hex'))"
+node -e "for(let i=0;i<5;i++)console.log((i<3?'hs_pro_':'hs_free_')+require('crypto').randomBytes(24).toString('hex'))"
 ```
-> Комментарий: первые 3 строки пометьте как PRO, последние 2 — FREE (демо,
-> 100 премиум-вызовов/мес). Сервер хранит только SHA-256 хэши — потерянный
-> ключ восстановить нельзя, только выпустить новый.
+> Комментарий: первые 3 строки (`hs_pro_…`) — PRO, последние 2 (`hs_free_…`) —
+> FREE (демо, 100 премиум-вызовов/мес). Ключ — вся строка вместе с приставкой:
+> по ней журнал узнаёт ключ и скрывает его.
+> Сервер хранит только SHA-256 хэши — потерянный ключ восстановить нельзя,
+> только выпустить новый.
 
 **2.2** 💻 Ключ подписи сигналов (СТАБИЛЬНАЯ криптоличность вашего track record):
 ```powershell
@@ -104,52 +100,9 @@ fly auth signup      # или fly auth login, если аккаунт уже е�
 > Комментарий: `fly auth signup` откроет браузер. Если `fly` «не распознано» —
 > перезапустите терминал ещё раз или перезагрузитесь (как было с npm).
 
-**3.2** 💻 Создайте `fly.toml` в корне репозитория. Файл с таким содержимым
-уже описан в `docs/LAUNCH.md`; создайте его так:
-```powershell
-cd $HOME\HyperliquidMCP-v1
-notepad fly.toml
-```
-Вставьте (имя приложения поменяйте на своё уникальное, например
-`hypersignal-<ваш-ник>`):
-```toml
-app = "hypersignal-mcp-ns8x"
-primary_region = "iad"
-
-[build]
-  dockerfile = "Dockerfile"
-
-[env]
-  PORT = "8080"
-  HL_NETWORK = "mainnet"
-  HYPERSIGNAL_DB_PATH = "/app/data/hypersignal.db"
-  HL_WS_ENABLED = "true"
-  TRUST_PROXY = "true"
-  HTTP_RATE_LIMIT_PER_MIN = "120"
-  ALERT_INTERVAL_SEC = "60"
-
-[http_service]
-  internal_port = 8080
-  force_https = true
-  auto_stop_machines = "off"
-  auto_start_machines = true
-  min_machines_running = 1
-
-  [[http_service.checks]]
-    interval = "30s"
-    timeout = "5s"
-    grace_period = "10s"
-    method = "GET"
-    path = "/healthz"
-
-[[mounts]]
-  source = "hypersignal_data"
-  destination = "/app/data"
-
-[[vm]]
-  size = "shared-cpu-1x"
-  memory = "512mb"
-```
+**3.2** `fly.toml` уже лежит в корне репозитория: приложение `hypersmash`, база
+`/app/data/hypersignal.db` на томе `hypersignal_data`. Для своего приложения
+поменяйте в нём `app` и подставляйте своё имя во все команды ниже.
 > Комментарии к критичным строкам:
 > • `auto_stop_machines = "off"` — сервер ДОЛЖЕН работать непрерывно: движок
 >   алертов тикает раз в минуту, whale-дельты копятся во времени; усыпление
@@ -159,23 +112,16 @@ primary_region = "iad"
 > • `[[mounts]]` — SQLite (ключи, счётчики, алерты, сигналы, снапшоты)
 >   живёт на томе и переживает рестарты/деплои.
 
-Сохраните файл, закоммитьте:
-```powershell
-git add fly.toml
-git commit -m "Add fly.toml"
-git push
-```
-
 **3.3** 💻 Создайте приложение и том (регион тот же, что в fly.toml):
 ```powershell
-fly apps create hypersignal-mcp-ns8x
-fly volumes create hypersignal_data --size 1 --region iad --app hypersignal-mcp-ns8x
+fly apps create hypersmash
+fly volumes create hypersignal_data --size 1 --region iad --app hypersmash
 ```
 > Комментарий: том 1 GB — с запасом на годы SQLite-данных. `--app` указывайте
 > везде, если имя в fly.toml отличается от дефолта.
 
 **✅ Контроль:** `fly apps list` показывает ваше приложение; `fly volumes list
---app hypersignal-mcp-ns8x` показывает том.
+--app hypersmash` показывает том.
 
 ---
 
@@ -183,7 +129,7 @@ fly volumes create hypersignal_data --size 1 --region iad --app hypersignal-mcp-
 
 **4.1** 💻 Залейте секреты (подставьте СВОИ значения из Этапа 2):
 ```powershell
-fly secrets set --app hypersignal-mcp-ns8x `
+fly secrets set --app hypersmash `
   HYPERSIGNAL_PRO_KEYS="proключ1,proключ2,proключ3" `
   HYPERSIGNAL_FREE_KEYS="freeключ1,freeключ2" `
   SIGNAL_SIGNING_KEY="ваш_base64_ключ_подписи" `
@@ -200,7 +146,7 @@ fly secrets set --app hypersignal-mcp-ns8x `
 
 **4.2** 💻 Деплой (сборка на серверах Fly — ваша машина не собирает ничего):
 ```powershell
-fly deploy --remote-only --app hypersignal-mcp-ns8x
+fly deploy --remote-only --app hypersmash
 ```
 > Комментарий: первый деплой идёт 3–6 минут (компилируется better-sqlite3 под
 > Linux). Смотрите лог сборки прямо в терминале. Ошибка «failed fetching»?
@@ -208,8 +154,8 @@ fly deploy --remote-only --app hypersignal-mcp-ns8x
 
 **4.3** 💻 Проверьте, что поднялось:
 ```powershell
-fly status --app hypersignal-mcp-ns8x
-fly logs --app hypersignal-mcp-ns8x
+fly status --app hypersmash
+fly logs --app hypersmash
 ```
 > В логах должны быть строки: `billing db ready`, `alert engine started`,
 > `hypersignal-mcp http ready`. Если видите `revoked bootstrap keys` — это
@@ -217,17 +163,17 @@ fly logs --app hypersignal-mcp-ns8x
 
 **✅ Контроль (главный):**
 ```powershell
-curl https://hypersignal-mcp-ns8x.fly.dev/healthz
+curl https://hypersmash.fly.dev/healthz
 ```
-Ответ: `{"ok":true,"server":"hypersignal-mcp","version":"1.0.0",...}`
+Ответ: `{"ok":true,"server":"hypersignal-mcp","version":"1.18.0",...}`
 
 ---
 
 ## ЭТАП 5. Приёмочные проверки боевого сервера (20 мин)
 
-**5.1** 💻 Список инструментов (должно быть 23, торговых — ни одного):
+**5.1** 💻 Список инструментов (должно быть 30, торговых — ни одного):
 ```powershell
-curl -s -X POST https://hypersignal-mcp-ns8x.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'
+curl -s -X POST https://hypersmash.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'
 ```
 > Комментарий: в PowerShell кавычки внутри JSON экранируются `\"`. Если
 > неудобно — используйте curl из Git Bash или сразу шаг 5.4 (Inspector).
@@ -235,13 +181,13 @@ curl -s -X POST https://hypersignal-mcp-ns8x.fly.dev/mcp -H "content-type: appli
 **5.2** 💻 Премиум-гейт работает (без ключа — 5 пробных вызовов в месяц на IP,
 шестой — отказ с прайсингом; число задаёт `HL_TRIAL_CALLS`, 0 выключает):
 ```powershell
-curl -s -X POST https://hypersignal-mcp-ns8x.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_funding_screener\",\"arguments\":{}}}'
+curl -s -X POST https://hypersmash.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_funding_screener\",\"arguments\":{}}}'
 ```
 Ожидание: первые 5 ответов с данными и строкой о пробном вызове, затем `payment_required`.
 
 **5.3** 💻 С Pro-ключом — живые данные:
 ```powershell
-curl -s -X POST https://hypersignal-mcp-ns8x.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -H "X-API-Key: proключ1" -d '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_funding_screener\",\"arguments\":{}}}'
+curl -s -X POST https://hypersmash.fly.dev/mcp -H "content-type: application/json" -H "accept: application/json, text/event-stream" -H "X-API-Key: proключ1" -d '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hl_funding_screener\",\"arguments\":{}}}'
 ```
 Ожидание: JSON с рынками и funding APR. **Это первый живой вызов вашего
 продукта** — Hyperliquid отвечает через ваш сервер.
@@ -251,9 +197,9 @@ curl -s -X POST https://hypersignal-mcp-ns8x.fly.dev/mcp -H "content-type: appli
 npx @modelcontextprotocol/inspector
 ```
 В открывшемся UI: Transport = «Streamable HTTP», URL =
-`https://hypersignal-mcp-ns8x.fly.dev/mcp`, в headers добавьте
+`https://hypersmash.fly.dev/mcp`, в headers добавьте
 `X-API-Key: proключ1` → Connect → Tools.
-Откройте `evals/eval.xml` из репозитория и проверьте все 10 вопросов —
+Откройте `evals/eval.xml` из репозитория и проверьте все 11 вопросов —
 каждый должен сходиться с эталонным ответом.
 > Комментарий: это ваш приёмочный тест. Особо проверьте: hl_get_markets
 > (BTC есть), hl_get_orderbook ETH (bid<ask), hl_whale_positions (когорта
@@ -266,7 +212,7 @@ npx @modelcontextprotocol/inspector
 `hl_poll_alerts` → должно прийти событие с подписью. После проверки удалите
 алерт (`hl_delete_alert`) или оставьте как демо.
 
-**✅ Контроль:** 10/10 evals сходятся, алерт сработал и запишется в track
+**✅ Контроль:** 11/11 evals сходятся, алерт сработал и запишется в track
 record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч скоринга).
 
 ---
@@ -282,7 +228,7 @@ record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч
       "command": "npx",
       "args": [
         "-y", "mcp-remote",
-        "https://hypersignal-mcp-ns8x.fly.dev/mcp",
+        "https://hypersmash.fly.dev/mcp",
         "--header", "X-API-Key: КЛЮЧ_КЛИЕНТА"
       ]
     }
@@ -294,7 +240,7 @@ record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч
 {
   "mcpServers": {
     "hypersignal": {
-      "url": "https://hypersignal-mcp-ns8x.fly.dev/mcp",
+      "url": "https://hypersmash.fly.dev/mcp",
       "headers": { "X-API-Key": "КЛЮЧ_КЛИЕНТА" }
     }
   }
@@ -318,9 +264,9 @@ record (`hl_signal_track_record` покажет 1 сигнал спустя 24ч
 
 **7.2** Процесс выдачи ключа (пока вручную, 2 минуты на клиента):
 1. Пришло письмо Stripe об оплате;
-2. 💻 сгенерируйте ключ: `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`;
+2. 💻 сгенерируйте ключ: `node -e "console.log('hs_pro_'+require('crypto').randomBytes(24).toString('hex'))"`;
 3. 💻 добавьте в секреты (СТАРЫЕ КЛЮЧИ СОХРАНЯЙТЕ в строке!):
-   `fly secrets set --app hypersignal-mcp-ns8x HYPERSIGNAL_PRO_KEYS="старый1,старый2,новый"`
+   `fly secrets set --app hypersmash HYPERSIGNAL_PRO_KEYS="старый1,старый2,новый"`
    (машина перезапустится сама, ~30 сек);
 4. Отправьте клиенту ключ + конфиг из Этапа 6.
 > Комментарий: отмена подписки → удалите ключ из строки и повторите
@@ -363,8 +309,8 @@ apify push
 | Cursor Directory (cursor.directory) | Submit MCP |
 | Официальный MCP Registry | PR в `github.com/modelcontextprotocol/registry` по их README |
 
-> Комментарий: в описаниях везде ведите на бесплатный ярус («7 free tools,
-> no key required») — это крючок; премиум продаёт `payment_required`-ответ сам.
+> Комментарий: в описаниях везде ведите на бесплатный ярус («14 free tools,
+> market data without a key») — это крючок; премиум продаёт `payment_required`-ответ сам.
 
 **8.3** Посты (шаблоны готовы в `docs/GTM.md`, RU+EN):
 X/Twitter-тред + Telegram в крипто-чаты. Лучший контент — скриншоты реальных
@@ -377,16 +323,54 @@ X/Twitter-тред + Telegram в крипто-чаты. Лучший конте�
 
 ## ЭТАП 9. Эксплуатация — еженедельная рутина (15 мин/нед)
 
-**9.1** Бэкап БД (ключи, счётчики, алерты, track record!):
+**9.1** Бэкап БД (ключи, счётчики, алерты, track record!). Один файл `.db`
+копировать нельзя: база в режиме WAL, свежие строки лежат в `-wal`. Команда
+`backup.js` (есть в образе с 1.18.0) делает полную копию живой базы, проверяет
+`integrity_check`, печатает размер и число таблиц и не перезаписывает файлы.
+
+Копия и скачивание:
 ```powershell
-fly ssh sftp get /app/data/hypersignal.db backup-$(Get-Date -Format yyyyMMdd).db --app hypersignal-mcp-ns8x
+$d = Get-Date -Format yyyyMMdd-HHmm
+fly ssh console --app hypersmash -C "env HYPERSIGNAL_DB_PATH=/app/data/hypersignal.db node /app/dist/backup.js /tmp/backup-$d.db"
+fly ssh sftp get /tmp/backup-$d.db backup-$d.db --app hypersmash
+```
+Проверка: команда напечатала `integrity_check: ok`, а размер скачанного файла
+совпадает со строкой `size:`:
+```powershell
+(Get-Item backup-$d.db).Length
+fly ssh console --app hypersmash -C "rm /tmp/backup-$d.db"
 ```
 > Комментарий: раз в неделю, файл в облако (Drive/Dropbox). Потеря БД =
 > потеря счётчиков и накопленного track record (ключи можно перевыпустить).
 
+**Восстановление** из файла `backup-ДАТА.db`. Всё, что записано после копии,
+пропадёт.
+1. Сохраните нынешнее состояние на томе (если база уже не читается, команда
+   откажет — тогда пропустите шаг):
+```powershell
+$d = Get-Date -Format yyyyMMdd-HHmm
+fly ssh console --app hypersmash -C "env HYPERSIGNAL_DB_PATH=/app/data/hypersignal.db node /app/dist/backup.js /app/data/before-restore-$d.db"
+```
+2. Загрузите копию под новым именем (поверх живой базы не загружать):
+```powershell
+fly ssh sftp put backup-ДАТА.db /app/data/restore.db --app hypersmash
+```
+3. Подмените базу и удалите старые `-wal` и `-shm` (иначе SQLite наложит их на
+   восстановленный файл), затем СРАЗУ перезапустите сервер:
+```powershell
+fly ssh console --app hypersmash -C "sh -c 'cd /app/data && chown node:node restore.db && rm -f hypersignal.db-wal hypersignal.db-shm && mv restore.db hypersignal.db'"
+fly apps restart hypersmash
+```
+4. Проверьте `https://hypersmash.fly.dev/healthz` и `/admin/stats` (9.2).
+
 **9.2** Мониторинг:
 - 🌐 uptimerobot.com (бесплатно) → HTTP-монитор на
-  `https://hypersignal-mcp-ns8x.fly.dev/healthz`, алерт на email/Telegram;
+  `https://hypersmash.fly.dev/healthz`, алерт на email/Telegram;
+- отчёт оператора (ключи по префиксу хеша, вызовы, алерты, track record):
+  `curl.exe https://hypersmash.fly.dev/admin/stats -H "Authorization: Bearer ВАШ_СЕКРЕТ"`,
+  другой месяц — `?period=ГГГГ-ММ`. Секрет задаётся
+  `fly secrets set --app hypersmash HYPERSIGNAL_ADMIN_SECRET=...`; без него
+  адрес отвечает 404, с неверным — 401;
 - `fly logs` при инцидентах; строка `alert tick failed` эпизодически — норма
   (сетевые сбои), постоянно — смотреть причину.
 
@@ -445,7 +429,7 @@ fly ssh sftp get /app/data/hypersignal.db backup-$(Get-Date -Format yyyyMMdd).db
 1. Кошелёк на Base для приёма USDC → `X402_PAY_TO`;
 2. Рабочий facilitator (Coinbase / x402.org) → `X402_FACILITATOR_URL`;
 3. ```powershell
-   fly secrets set --app hypersignal-mcp-ns8x X402_ENABLED=true X402_PAY_TO=0x... X402_FACILITATOR_URL=https://... X402_PRICE_PER_CALL_USDC=0.01
+   fly secrets set --app hypersmash X402_ENABLED=true X402_PAY_TO=0x... X402_FACILITATOR_URL=https://... X402_PRICE_PER_CALL_USDC=0.01
    ```
 4. Проверка: премиум-вызов без ключа теперь возвращает x402 requirements
    (вместо просто payment_required); тестовый платёж — вызов проходит.
@@ -455,11 +439,11 @@ fly ssh sftp get /app/data/hypersignal.db backup-$(Get-Date -Format yyyyMMdd).db
 
 ## Сводный чек-лист (распечатать)
 
-- [ ] 1. v1.0.0 запушен в GitHub
+- [ ] 1. Репозиторий склонирован
 - [ ] 2. Секреты сгенерированы и сохранены (ключи, signing key, киты)
-- [ ] 3. flyctl установлен, app + volume созданы, fly.toml в репо
-- [ ] 4. `fly secrets set` + `fly deploy --remote-only` → healthz = 1.0.0
-- [ ] 5. tools/list = 23, гейт без ключа, данные с ключом, 10/10 evals,
+- [ ] 3. flyctl установлен, app + volume созданы
+- [ ] 4. `fly secrets set` + `fly deploy --remote-only` → healthz = 1.18.0
+- [ ] 5. tools/list = 30, гейт без ключа, данные с ключом, 11/11 evals,
         алерт сработал
 - [ ] 6. Свой Claude/Cursor подключён и работает
 - [ ] 7. Stripe-ссылка создана, процесс выдачи ключей отработан, Apify запушен

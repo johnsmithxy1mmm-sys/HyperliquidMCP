@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { createHmac, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
+import { assertLiveOwner } from "../billing/keyData.js";
 import { ToolError } from "../core/errors.js";
 import { log } from "../logger.js";
 
@@ -82,6 +83,7 @@ export class WebhookStore {
 
   /** Set the key's URL with a fresh signing secret, returned to show once. */
   set(subject: string, url: string, now = Date.now()): string {
+    assertLiveOwner(this.db, subject);
     const secret = randomBytes(32).toString("hex");
     this.db
       .prepare(

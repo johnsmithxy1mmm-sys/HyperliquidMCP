@@ -5,13 +5,14 @@ import { getMarketRows, buildRow, type MarketRow } from "../../hl/markets.js";
 import { round, paginate } from "../../core/format.js";
 import { ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
 import { resolveDexArg } from "../../hl/account.js";
+import { rethrowUnlessSource, sourceUnavailable } from "../../hl/upstream.js";
 import { log } from "../../logger.js";
 
 /**
  * HIP-3 markets are builder-deployed perps (RWA / equity-style) living on
  * SEPARATE perp dexs, not the main universe. Coverage strategy:
  *   1. enumerate builder dexs via `perpDexs` (verified endpoint);
- *   2. fetch each dex's metaAndAssetCtxs (try/catch — skip dexs that fail);
+ *   2. fetch each dex's metaAndAssetCtxs (dexs that fail are named; none answering is an error);
  *   3. plus any ":"-named rows already present in the main universe.
  * Optionally pass `spotRefs` (coin -> external spot price) for basis calc.
  */
@@ -46,6 +47,7 @@ export const hip3Analytics: ToolDef = {
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   run: async (args, ctx) => {
+    await dexList(ctx);
     // The exact live name: testnet has dexes that differ only in case ("VOLMEX", "volmex").
     const dex = await resolveDexArg(ctx.hl, args.dex);
     const dexFilter = dex === "all" ? undefined : dex;
@@ -81,7 +83,8 @@ export const hip3Analytics: ToolDef = {
             (dexsFailed.length ? `, ${dexsFailed.length} unavailable` : "") +
             `).`
           : `${markets.length} HIP-3 markets across ${dexsScanned.length} dexs. ` +
-            `Top by volume: ${page.items.slice(0, 3).map((m) => m.coin).join(", ")}.`,
+            `Top by volume: ${page.items.slice(0, 3).map((m) => m.coin).join(", ")}.` +
+            (dexsFailed.length ? ` Incomplete: ${dexsFailed.join(", ")} did not answer.` : ""),
       data: {
         hip3MarketCount: markets.length,
         dexsScanned,
@@ -94,6 +97,24 @@ export const hip3Analytics: ToolDef = {
     };
   },
 };
+
+/** Names of the live builder dexs. Without them there is nothing to report, so their absence is an error. */
+async function dexList(ctx: ToolContext): Promise<string[]> {
+  try {
+    return (await ctx.hl.perpDexs()).flatMap((d) => (d?.name ? [d.name] : []));
+  } catch (err) {
+    throw sourceUnavailable("Hyperliquid did not return the list of HIP-3 dexes. Try again in a minute.", err);
+  }
+}
+
+async function dexRows(ctx: ToolContext, dex: string): Promise<MarketRow[]> {
+  const [meta, ctxs] = await ctx.hl.metaAndAssetCtxsForDex(dex);
+  return meta.universe.flatMap((m, i) => {
+    const c = ctxs[i];
+    if (!m || !c || m.isDelisted === true) return [];
+    return [{ ...buildRow(m, c, i), coin: m.name.includes(":") ? m.name : `${dex}:${m.name}`, isHip3: true }];
+  });
+}
 
 async function collectHip3Rows(
   ctx: ToolContext,
@@ -109,32 +130,34 @@ async function collectHip3Rows(
   // 2) Builder dexs (the canonical source of HIP-3 markets).
   const dexsScanned: string[] = [];
   const dexsFailed: string[] = [];
-  let dexNames: string[] = [];
-  try {
-    dexNames = (await ctx.hl.perpDexs())
-      .filter((d): d is NonNullable<typeof d> => d !== null && typeof d?.name === "string" && d.name.length > 0)
-      .map((d) => d.name);
-  } catch (err) {
-    log.warn("perpDexs unavailable", { err: String(err) });
-  }
+  let dexNames = await dexList(ctx);
   if (dexFilter) dexNames = dexNames.filter((n) => n === dexFilter);
 
-  for (const dex of dexNames.slice(0, MAX_DEXS)) {
-    try {
-      const [meta, ctxs] = await ctx.hl.metaAndAssetCtxsForDex(dex);
-      for (let i = 0; i < meta.universe.length; i++) {
-        const m = meta.universe[i];
-        const c = ctxs[i];
-        if (!m || !c || m.isDelisted === true) continue;
-        const row = buildRow(m, c, i);
-        const coin = m.name.includes(":") ? m.name : `${dex}:${m.name}`;
-        byCoin.set(coin, { ...row, coin, isHip3: true });
+  // All at once, MAX_DEXS at most: dexes that hang must not add up their deadlines.
+  const answers = await Promise.all(
+    dexNames.slice(0, MAX_DEXS).map(async (dex): Promise<{ dex: string; rows?: MarketRow[]; err?: unknown }> => {
+      try {
+        return { dex, rows: await dexRows(ctx, dex) };
+      } catch (err) {
+        rethrowUnlessSource(err);
+        log.warn("builder dex fetch failed", { dex, err: String(err) });
+        return { dex, err };
       }
-      dexsScanned.push(dex);
-    } catch (err) {
-      log.warn("builder dex fetch failed", { dex, err: String(err) });
+    }),
+  );
+  let failure: unknown;
+  for (const { dex, rows, err } of answers) {
+    if (!rows) {
+      failure = err;
       dexsFailed.push(dex);
+      continue;
     }
+    for (const row of rows) byCoin.set(row.coin, row);
+    dexsScanned.push(dex);
+  }
+
+  if (dexsScanned.length === 0 && dexsFailed.length > 0) {
+    throw sourceUnavailable(`No HIP-3 dex answered (${dexsFailed.join(", ")}). Try again in a minute.`, failure);
   }
 
   let rows = [...byCoin.values()];

@@ -28,6 +28,8 @@ export interface AlertRecord {
   lastFiredAt: number | null;
   lastState: unknown;
   createdAt: number;
+  /** The stored params could not be read: never evaluated, but listed so the owner can delete it. */
+  broken?: boolean;
 }
 
 export interface FiredEvent {

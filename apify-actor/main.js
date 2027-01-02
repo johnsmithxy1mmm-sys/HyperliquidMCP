@@ -6,6 +6,7 @@
 //   MCP_SERVER_URL  e.g. https://hypersmash.fly.dev/mcp
 //   MCP_API_KEY     a PRO key on your server (kept server-side; users never see it)
 import { Actor } from "apify";
+import { deliver } from "./deliver.js";
 import { resolveTarget } from "./target.js";
 
 const EXPORTED = [
@@ -60,17 +61,8 @@ try {
   const summary = result?.content?.[0]?.text ?? "";
   const data = result?.structuredContent ?? {};
 
-  // Charge one pay-per-event unit for the delivered premium result.
-  if (typeof Actor.charge === "function") {
-    try {
-      await Actor.charge({ eventName: "premium-call" });
-    } catch (chargeErr) {
-      console.warn(`premium-call charge failed (continuing): ${chargeErr instanceof Error ? chargeErr.message : chargeErr}`);
-    }
-  }
-
-  await Actor.pushData({ tool, summary, data, ts: Date.now() });
-  await Actor.setValue("OUTPUT", { tool, summary, data });
+  // Charges one pay-per-event unit first: an unpaid result is never stored.
+  await deliver(Actor, { tool, summary, data });
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   await Actor.pushData({ error: message });

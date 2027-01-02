@@ -47,12 +47,13 @@ fly auth signup      # или: fly auth login
 Ключи — это то, что вы продаёте. Сгенерируйте несколько:
 ```bash
 # Linux/macOS
-openssl rand -hex 24
+echo "hs_pro_$(openssl rand -hex 24)"
 # Windows PowerShell
-node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+node -e "console.log('hs_pro_'+require('crypto').randomBytes(24).toString('hex'))"
 ```
 Сохраните: одни пойдут в `HYPERSIGNAL_PRO_KEYS` (безлимит), другие — в
-`HYPERSIGNAL_FREE_KEYS` (100 премиум-вызовов/мес).
+`HYPERSIGNAL_FREE_KEYS` (100 премиум-вызовов/мес); для них замените в команде
+`hs_pro_` на `hs_free_`. Ключ — вся строка: по приставке журнал его скрывает.
 
 ### Шаг 3. Создать `fly.toml` в корне репозитория
 ```toml
@@ -160,7 +161,7 @@ caddy run    # или systemd-сервис
 ```
 
 ## Прогнать evals (после деплоя)
-Откройте `evals/eval.xml` и вручную задайте 10 вопросов агенту, подключённому к
+Откройте `evals/eval.xml` и вручную задайте 11 вопросов агенту, подключённому к
 серверу. Все ответы должны сходиться — это ваш приёмочный тест.
 
 ---
@@ -179,7 +180,7 @@ caddy run    # или systemd-сервис
    Payment Links → recurring. (Stripe может быть недоступен из Казахстана: проверьте.
    План проекта для Pro — оплата USDC через x402, см. README, раздел Pricing.)
 2. После оплаты (вручную или через Stripe webhook) выдайте клиенту ключ:
-   - сгенерируйте `openssl rand -hex 24`;
+   - сгенерируйте `echo "hs_pro_$(openssl rand -hex 24)"`;
    - добавьте его в `HYPERSIGNAL_PRO_KEYS` и передеплойте секреты:
      ```bash
      fly secrets set HYPERSIGNAL_PRO_KEYS="старые...,новыйКлюч"

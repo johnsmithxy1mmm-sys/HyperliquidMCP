@@ -6,6 +6,8 @@
 import type { ToolContext } from "../tools/registry.js";
 import { normalizeAccount, accountStateFor, resolveDex, type NormalizedAccount, type NormalizedPosition } from "./account.js";
 import { isAddress, round } from "../core/format.js";
+import { abortError, currentCall } from "../core/callContext.js";
+import { ToolError, UpstreamError } from "../core/errors.js";
 import { log } from "../logger.js";
 import type { CohortResolution } from "./cohort.js";
 import { snapshotPeriodMin } from "./cohortRefresh.js";
@@ -28,9 +30,83 @@ export function cohortSizeFor(dex: string | undefined, topN: number): { topN: nu
   return { topN: MAX_WALLETS_ALL_DEXES, cappedTo: MAX_WALLETS_ALL_DEXES };
 }
 
+/** What a cohort read brought back, and how many wallets it lacks for which reason. */
+export interface CohortLoad<T> {
+  loaded: T[];
+  requested: number;
+  failed: number;
+  reasons: Map<string, number>;
+  /** The error to answer with when nothing loaded. */
+  cause?: unknown;
+}
+
 /**
- * Fetch accounts on the main dex (no `dex`), one HIP-3 dex, or "all", with
- * bounded concurrency; failed wallets are skipped (graceful).
+ * Loads wallets `concurrency` at a time. A round in which none loaded ends the read: the server is busy
+ * or Hyperliquid is down, and the rest would only wait to fail too. A cancelled call throws.
+ */
+export async function loadWallets<T>(
+  addresses: string[],
+  concurrency: number,
+  load: (address: string) => Promise<T>,
+): Promise<CohortLoad<T>> {
+  const loaded: T[] = [];
+  const reasons = new Map<string, number>();
+  const count = (reason: string, n: number): void => void reasons.set(reason, (reasons.get(reason) ?? 0) + n);
+  let cause: unknown;
+  for (let i = 0; i < addresses.length; i += concurrency) {
+    const batch = addresses.slice(i, i + concurrency);
+    const results = await Promise.allSettled(batch.map(load));
+    const { signal } = currentCall();
+    if (signal?.aborted) throw abortError(signal);
+    let reason = "";
+    results.forEach((result, j) => {
+      if (result.status === "fulfilled") {
+        loaded.push(result.value);
+        return;
+      }
+      const err: unknown = result.reason;
+      log.warn("cohort wallet fetch failed", { address: batch[j], err: String(err) });
+      reason = failureReason(err);
+      count(reason, 1);
+      if (cause === undefined || (isBusy(err) && !isBusy(cause))) cause = err;
+    });
+    if (results.every((r) => r.status === "rejected")) {
+      const notReached = addresses.length - i - batch.length;
+      if (notReached > 0) count(reason, notReached);
+      break;
+    }
+  }
+  return { loaded, requested: addresses.length, failed: addresses.length - loaded.length, reasons, cause };
+}
+
+const isBusy = (err: unknown): boolean => err instanceof ToolError && err.code === "server_busy";
+
+function failureReason(err: unknown): string {
+  if (isBusy(err)) return "the server was busy";
+  return err instanceof UpstreamError ? "Hyperliquid did not answer or returned an error" : "their data could not be read";
+}
+
+/** A sentence for the summary naming the missing wallets, or "" when none are. */
+export function missingWalletsNote({ requested, failed, reasons }: CohortLoad<unknown>): string {
+  if (failed === 0) return "";
+  const why = [...reasons].map(([reason, n]) => `${n} because ${reason}`).join(", ");
+  return ` Incomplete: ${failed} of ${requested} wallets did not load (${why}).`;
+}
+
+/** Accounts for a tool's answer, on `dex` as in fetchCohortAccounts. Throws the cause when no wallet loaded. */
+export async function loadCohortAccounts(ctx: ToolContext, addresses: string[], dex?: string): Promise<CohortLoad<CohortAccount>> {
+  const load = await loadWallets(addresses, 5, async (address) => ({
+    address,
+    account: normalizeAccount(await accountStateFor(ctx.hl, address, dex)),
+  }));
+  if (load.loaded.length === 0 && load.failed > 0) throw load.cause;
+  return load;
+}
+
+/**
+ * For background passes, which go on past a bad stretch: fetch accounts on the
+ * main dex (no `dex`), one HIP-3 dex, or "all", with bounded concurrency; failed
+ * wallets are skipped (graceful).
  */
 export async function fetchCohortAccounts(
   ctx: ToolContext,
@@ -109,8 +185,7 @@ export function recordOnCall(
 }
 
 /** Why a change is missing. */
-export function noHistoryNote(source: "background" | "on_call", walletsLoaded: number): string {
-  if (walletsLoaded === 0) return "No cohort wallet loaded, so nothing could be compared. Retry shortly.";
+export function noHistoryNote(source: "background" | "on_call"): string {
   return source === "background"
     ? `Position history is still being collected: snapshots are taken in the background about every ${snapshotPeriodMin()} minutes, so changes appear once one is old enough.`
     : "No position history for these wallets on this dex: they are recorded only when this tool is called. Call again after the period you want to compare.";

@@ -3,7 +3,9 @@
  * (see .env.example). Never hardcode secrets. `loadConfig()` is pure and cached.
  */
 
-export type Network = "mainnet" | "testnet";
+import { checkEnv, envNetwork, envNum, type Network } from "./core/env.js";
+
+export type { Network };
 
 export interface BuilderConfig {
   /** Builder address that receives builder-code fees on trading-tier orders. */
@@ -86,23 +88,6 @@ function envBool(name: string, def: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(v.trim().toLowerCase());
 }
 
-function envNum(name: string, def: number): number {
-  const v = process.env[name];
-  if (v === undefined || v.trim() === "") return def;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : def;
-}
-
-/**
- * envNum with sanity bounds. A typo'd HL_REQUEST_TIMEOUT_MS=0 would abort every
- * request instantly and a negative HL_MAX_RETRIES would skip the request loop
- * entirely — misconfiguration should degrade to a working default, not take the
- * server down in a way that looks like a Hyperliquid outage.
- */
-function envNumClamped(name: string, def: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, envNum(name, def)));
-}
-
 function envList(name: string): string[] {
   const v = process.env[name];
   if (!v) return [];
@@ -117,13 +102,14 @@ let cached: Config | undefined;
 export function loadConfig(): Config {
   if (cached) return cached;
 
-  const network: Network = (process.env.HL_NETWORK as Network) === "testnet" ? "testnet" : "mainnet";
+  checkEnv();
+  const network = envNetwork();
   const base = network === "testnet" ? TESTNET : MAINNET;
   const wsUrl =
     process.env.HL_WS_URL ??
     (network === "testnet" ? "wss://api.hyperliquid-testnet.xyz/ws" : "wss://api.hyperliquid.xyz/ws");
 
-  const feeTenthsBps = clampFee(envNum("HL_BUILDER_FEE_TENTHS_BPS", 5));
+  const feeTenthsBps = clampFee(envNum("HL_BUILDER_FEE_TENTHS_BPS"));
 
   cached = {
     network,
@@ -131,15 +117,15 @@ export function loadConfig(): Config {
     exchangeBaseUrl: `${base}/exchange`,
     wsUrl,
 
-    requestTimeoutMs: envNumClamped("HL_REQUEST_TIMEOUT_MS", 10_000, 500, 120_000),
-    maxRetries: envNumClamped("HL_MAX_RETRIES", 3, 0, 10),
-    rateWeightPerMin: envNumClamped("HL_RATE_WEIGHT_PER_MIN", 1_100, 10, 100_000),
+    requestTimeoutMs: envNum("HL_REQUEST_TIMEOUT_MS"),
+    maxRetries: envNum("HL_MAX_RETRIES"),
+    rateWeightPerMin: envNum("HL_RATE_WEIGHT_PER_MIN"),
 
     wsEnabled: envBool("HL_WS_ENABLED", true),
 
-    dbPath: process.env.HYPERSIGNAL_DB_PATH ?? "./data/hypersignal.db",
+    dbPath: process.env.HYPERSIGNAL_DB_PATH?.trim() || "./data/hypersignal.db",
 
-    httpPort: envNumClamped("PORT", 8080, 1, 65_535),
+    httpPort: envNum("PORT"),
     httpPath: process.env.MCP_HTTP_PATH ?? "/mcp",
 
     builder: {
@@ -150,7 +136,7 @@ export function loadConfig(): Config {
     tradingEnabled: envBool("HL_ENABLE_TRADING", false),
     hip3TradingEnabled: envBool("HL_ENABLE_HIP3_TRADING", false),
     agentPrivateKey: process.env.HL_AGENT_PRIVATE_KEY?.trim() || undefined,
-    maxOrderNotionalUsd: envNumClamped("HL_MAX_ORDER_NOTIONAL_USD", 10_000, 1, 1_000_000_000),
+    maxOrderNotionalUsd: envNum("HL_MAX_ORDER_NOTIONAL_USD"),
     accountAddress: process.env.HL_ACCOUNT_ADDRESS?.trim() || undefined,
 
     whaleAddresses: envList("HL_WHALE_ADDRESSES"),
@@ -162,9 +148,9 @@ export function loadConfig(): Config {
       network: process.env.X402_NETWORK ?? "base",
       asset: process.env.X402_ASSET ?? "USDC",
       facilitatorUrl: process.env.X402_FACILITATOR_URL?.trim() || undefined,
-      pricePerCallUsdc: envNum("X402_PRICE_PER_CALL_USDC", 0.01),
+      pricePerCallUsdc: envNum("X402_PRICE_PER_CALL_USDC"),
       proPriceUsdc: process.env.X402_PRO_PRICE_USDC?.trim()
-        ? envNumClamped("X402_PRO_PRICE_USDC", 29, 0.01, 100_000) // floor: a 0 or leftover test value must not give Pro away
+        ? envNum("X402_PRO_PRICE_USDC")
         : undefined,
     },
 

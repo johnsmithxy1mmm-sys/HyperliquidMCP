@@ -1,7 +1,9 @@
 import { z } from "zod";
-import type { ToolDef } from "../registry.js";
+import type { ToolContext, ToolDef } from "../registry.js";
+import { TTL, TtlLruCache } from "../../core/cache.js";
 import { isAddress, num, round, sharpe, sortino, maxDrawdown } from "../../core/format.js";
 import { ANALYTICS_DISCLAIMER } from "../../hl/whales.js";
+import { rethrowUnlessSource, sourceUnavailable } from "../../hl/upstream.js";
 import { log } from "../../logger.js";
 
 interface PortfolioPeriod {
@@ -18,6 +20,21 @@ interface VaultDetails {
   isClosed?: boolean;
   portfolio?: Array<[string, PortfolioPeriod]>;
   followers?: Array<{ user?: string; vaultEquity?: string; pnl?: string; daysFollowing?: number }>;
+}
+
+/**
+ * Metrics by vault, one cache per exchange client, so that a repeat does not spend 20 units of budget on each vault again.
+ * Only the metrics: whole answers, followers and history included, are too large to keep.
+ */
+const metricsCache = new WeakMap<ToolContext["hl"], TtlLruCache>();
+
+function vaultMetrics(hl: ToolContext["hl"], vaultAddress: string): Promise<Record<string, unknown> | null> {
+  const cache = metricsCache.get(hl) ?? new TtlLruCache();
+  metricsCache.set(hl, cache);
+  return cache.getOrLoad(vaultAddress, TTL.vaultDetails, async () => {
+    const d = await hl.rawInfo<VaultDetails | null>({ type: "vaultDetails", vaultAddress });
+    return d && (d.portfolio || d.followers) ? deriveMetrics(d) : null; // null: not a vault
+  });
 }
 
 /**
@@ -68,23 +85,30 @@ export const vaultScreener: ToolDef = {
     const unavailable: string[] = [...invalid];
     const results: Array<Record<string, unknown>> = [];
 
+    const failures: unknown[] = [];
+
     await Promise.all(
       list.map(async (vaultAddress) => {
         try {
-          const d = await ctx.hl.rawInfo<VaultDetails>({ type: "vaultDetails", vaultAddress });
-          if (!d || (!d.portfolio && !d.followers)) {
+          const metrics = await vaultMetrics(ctx.hl, vaultAddress);
+          if (!metrics) {
             unavailable.push(vaultAddress);
             return;
           }
-          const metrics = deriveMetrics(d);
           if (Number(metrics.tvlUsd) < minTvl) return;
           results.push({ vaultAddress, ...metrics });
         } catch (err) {
+          rethrowUnlessSource(err);
+          failures.push(err);
           log.warn("vaultDetails failed", { vaultAddress, err: String(err) });
           unavailable.push(vaultAddress);
         }
       }),
     );
+
+    if (failures.length === list.length) {
+      throw sourceUnavailable("Hyperliquid did not return any of these vaults. Check the addresses, or try again in a minute.", failures[0]);
+    }
 
     // Map sort names to the actual metric field names.
     const SORT_FIELD: Record<string, string> = {

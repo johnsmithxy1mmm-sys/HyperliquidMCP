@@ -38,15 +38,21 @@ export function evaluateAlert(alert: AlertRecord, inp: EvalInputs): EvalResult {
   }
 }
 
+/** Not seen over the threshold on this side yet. A state saved before the sign was says nothing about sides. */
+function isNews(alert: AlertRecord, sign: number): boolean {
+  const prev = alert.lastState as { over?: boolean; sign?: number } | null;
+  return prev?.over !== true || (prev.sign !== undefined && prev.sign !== sign);
+}
+
 function evalFundingApr(alert: AlertRecord, inp: EvalInputs): EvalResult {
   const threshold = alert.params.aprThreshold ?? 0.5;
   const coin = alert.params.coin ?? "?";
   if (inp.fundingApr === undefined || inp.markPx === undefined) return { fired: false };
   const over = Math.abs(inp.fundingApr) >= threshold;
-  const prevOver = (alert.lastState as { over?: boolean } | null)?.over === true;
-  const state = { over };
-  // Fire only on the rising edge (crossing into "over").
-  if (over && !prevOver) {
+  const sign = over ? (inp.fundingApr > 0 ? 1 : -1) : 0;
+  const state = { over, sign };
+  // Fire only on the rising edge (crossing into "over") or a jump to the other side.
+  if (over && isNews(alert, sign)) {
     // Carry direction: positive funding => shorts receive => "short"; else "long".
     const direction: "long" | "short" = inp.fundingApr > 0 ? "short" : "long";
     return {
@@ -66,11 +72,11 @@ function evalPriceMove(alert: AlertRecord, inp: EvalInputs): EvalResult {
   if (inp.markPx === undefined || inp.priorPx === undefined || inp.priorPx <= 0) return { fired: false };
   const ret = (inp.markPx - inp.priorPx) / inp.priorPx;
   const over = Math.abs(ret) >= movePct;
-  const prevOver = (alert.lastState as { over?: boolean } | null)?.over === true;
-  const state = { over };
+  const sign = over ? (ret > 0 ? 1 : -1) : 0;
+  const state = { over, sign };
   // Rising edge only: a move that persists for the whole window would
   // otherwise re-fire on every cooldown and flood the track record.
-  if (over && !prevOver) {
+  if (over && isNews(alert, sign)) {
     const direction: "long" | "short" = ret > 0 ? "long" : "short";
     return {
       fired: true,

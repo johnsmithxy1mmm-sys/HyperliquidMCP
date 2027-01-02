@@ -15,6 +15,8 @@ export interface AssetMeta {
 
 export interface PerpMeta {
   universe: AssetMeta[];
+  /** Spot token index of the dex's collateral (0 = USDC). */
+  collateralToken?: number;
 }
 
 export interface AssetCtx {
@@ -31,6 +33,12 @@ export interface AssetCtx {
 
 /** metaAndAssetCtxs returns a tuple [PerpMeta, AssetCtx[]] index-aligned to universe. */
 export type MetaAndAssetCtxs = [PerpMeta, AssetCtx[]];
+
+/** The contexts name their pair in `coin`; they are not in the order of the universe. */
+export type SpotMetaAndAssetCtxs = [
+  { universe: Array<{ name: string; /** [base, quote] token indexes */ tokens: [number, number] }> },
+  Array<{ coin: string; markPx: string }>,
+];
 
 export interface L2Level {
   px: string;
@@ -95,6 +103,26 @@ export interface ClearinghouseState {
   withdrawable: string;
   assetPositions: AssetPosition[];
   time: number;
+}
+
+export interface SpotBalance {
+  coin: string;
+  token: number;
+  total: string;
+  hold: string;
+  entryNtl: string;
+  /** Present on tokens that count as collateral in portfolio margin. */
+  ltv?: string;
+  supplied?: string;
+  borrowed?: string;
+}
+
+/** spotClearinghouseState; the last two fields come only for unified and portfolio-margin accounts. */
+export interface SpotClearinghouseState {
+  balances: SpotBalance[];
+  /** [token index, amount left before liquidation] */
+  tokenToAvailableAfterMaintenance?: Array<[number, string]>;
+  portfolioMarginRatio?: string;
 }
 
 export interface OpenOrder {

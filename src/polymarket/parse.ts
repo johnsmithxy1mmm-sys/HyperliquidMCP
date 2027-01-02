@@ -17,14 +17,16 @@ export interface ParsedThreshold {
 const ASSET_MAP: Array<{ re: RegExp; coin: string; name: string }> = [
   { re: /\b(bitcoin|btc)\b/i, coin: "BTC", name: "Bitcoin" },
   { re: /\b(ethereum|ether|eth)\b/i, coin: "ETH", name: "Ethereum" },
-  { re: /\b(solana|sol)\b/i, coin: "SOL", name: "Solana" },
+  // Tickers that are also words or names count in capitals only ("Sol Bamba", "Hype House").
+  { re: /\b([Ss]olana|SOLANA|SOL)\b/, coin: "SOL", name: "Solana" },
   { re: /\b(dogecoin|doge)\b/i, coin: "DOGE", name: "Dogecoin" },
   { re: /\b(ripple|xrp)\b/i, coin: "XRP", name: "XRP" },
   { re: /\b(cardano|ada)\b/i, coin: "ADA", name: "Cardano" },
-  { re: /\b(avalanche|avax)\b/i, coin: "AVAX", name: "Avalanche" },
+  // Also a hockey team: the word alone is the coin only next to a dollar price.
+  { re: /\bavax\b|\bavalanche\b(?=.*\$)/i, coin: "AVAX", name: "Avalanche" },
   { re: /\b(chainlink|link)\b/i, coin: "LINK", name: "Chainlink" },
   { re: /\b(litecoin|ltc)\b/i, coin: "LTC", name: "Litecoin" },
-  { re: /\b(hyperliquid|hype)\b/i, coin: "HYPE", name: "Hyperliquid" },
+  { re: /\b([Hh]yperliquid|HYPERLIQUID|HYPE)\b/, coin: "HYPE", name: "Hyperliquid" },
 ];
 
 const TOUCH_WORDS = /\b(reach|hit|touch|surpass|rise to|get to|all-?time high|ath)\b/i;
@@ -41,7 +43,7 @@ const BELOW_WORDS = /\b(below|under|less than|≤|<=)\b/i;
  * these must be refused outright rather than scored.
  */
 const NON_PRICE_SUBJECTS =
-  /\b(dominance|market\s?cap|marketcap|supply|hashrate|hash\s?rate|difficulty|fees?|gas|volume|tvl|apy|apr|inflation|holders?|addresses|transactions|nodes?|staked?|percent)\b|%/i;
+  /\b(dominance|market\s?cap|marketcap|supply|hashrate|hash\s?rate|difficulty|fees?|gas|volume|tvl|apy|apr|inflation|holders?|addresses|transactions|nodes?|staked?|inflows?|outflows?|percent)\b|%/i;
 // `%` sits outside the \b group: a word boundary never follows it before a space,
 // so "SOL +10% this week" slipped through and was priced as a $10 threshold.
 
@@ -59,6 +61,18 @@ const TOUCH_BELOW_BY = /\b(fall below|drop below|dip below|sink below|go below)\
 /** A number right after a month name is a day of the month ("October 28"). */
 const MONTH_BEFORE =
   /\b(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?)\.?\s*$/i;
+
+/** A number without a dollar sign is a price only right after a word that prices take ("hit 3"). */
+const BARE_PRICE =
+  /(\b(reach|hit|touch|surpass|pass|top|above|over|exceed|below|under|than|to|at|of)|[<>]=?|[≥≤])\s*\d[\d,]*(\.\d+)?\s*(k|thousand|mm?|million|bn|billion)?\b/i;
+/** What such a number counts when it is not a price: "over 700,000 BTC", "reach 10 million followers". */
+const COUNTED = /^\s*(bitcoins?|btc|ethereum|ether|eth|solana|sol|dogecoin|doge|xrp|cardano|ada|avax|chainlink|link|litecoin|ltc|hype|followers|subscribers|users|goals|points|games|matches)\b/i;
+
+function namesPrice(question: string): boolean {
+  if (/\$\s*\d/.test(question)) return true;
+  const bare = BARE_PRICE.exec(question);
+  return bare !== null && !COUNTED.test(question.slice(bare.index + bare[0].length));
+}
 
 /** Two thresholds in one question: a range or a compound bet, not a single event. */
 const COMPOUND = /\b(and|or)\b/i;
@@ -79,7 +93,7 @@ export function parseThresholdMarket(question: string): ParsedThreshold | null {
   if (assetsMentioned > 1) return null;
 
   const thresholdUsd = parseThresholdUsd(question);
-  if (thresholdUsd === null) return null;
+  if (thresholdUsd === null || !namesPrice(question)) return null;
 
   // "above $90k and below $100k" is a range; a single-threshold model prices it
   // wrongly in a way no disclaimer covers.

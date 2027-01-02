@@ -4,6 +4,9 @@
 # the dashboard (never commit keys).
 app = "hypersmash"
 primary_region = "iad"          # change to your nearest: fra, sin, lax, ...
+# The server finishes running calls for up to 40 s (src/http/shutdown.ts).
+kill_signal = "SIGTERM"
+kill_timeout = 45
 
 [build]
   dockerfile = "Dockerfile"

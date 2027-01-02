@@ -48,7 +48,7 @@ export const polymarketDivergence: ToolDef = {
     "checks the market's own price ladder for logically impossible orderings (P(further threshold) > P(nearer)), " +
     "collapses duplicate contract listings, and reports each estimate's sensitivity to the volatility input. " +
     "Rows where a diffusion model is out of its depth (extreme tails the market prices but a no-jump model cannot) " +
-    "are flagged, not asserted. Optionally use perp funding as drift. Estimate under lognormal dynamics. " +
+    "are flagged, not asserted. Optionally use perp funding as drift, for at-expiry and touch markets alike. Estimate under lognormal dynamics. " +
     ANALYTICS_DISCLAIMER,
   inputSchema: {
     coin: z.string().describe("Perp coin symbol, e.g. 'BTC'."),
@@ -93,7 +93,7 @@ export const polymarketDivergence: ToolDef = {
     const S = market.markPx;
 
     const client = new PolymarketClient(ctx.config);
-    const pmMarkets = await client.activeMarkets();
+    const { markets: pmMarkets, complete } = await client.activeMarkets();
 
     const now = Date.now();
     let skipped = 0;
@@ -172,15 +172,17 @@ export const polymarketDivergence: ToolDef = {
       .sort((a, b) => Math.abs(b.edge) - Math.abs(a.edge))
       .slice(0, args.limit as number);
 
+    const incomplete = complete ? "" : ` Incomplete: Polymarket stopped answering after ${pmMarkets.length} markets, so less traded ones are missing.`;
     const note =
       pmMarkets.length === 0
-        ? "No Polymarket markets returned (endpoint unreachable or empty). Divergence needs live Polymarket data."
-        : "Lognormal estimate from HL price + realized vol; 'touch' uses a one-touch barrier. Not a guarantee. " +
+        ? "Polymarket answered with no active markets, so there is nothing to compare."
+        : "Lognormal estimate from HL price + realized vol; 'touch' uses a one-touch barrier with the same drift. Not a guarantee. " +
           "hlImpliedProbRange spans a ±20% relative volatility band — treat it, not the point estimate, as the " +
           "model's real precision. Question text is parsed heuristically; markets whose threshold is implausible " +
           "versus spot, that name more than one asset, or that are not USD price thresholds (dominance, market " +
           "cap, supply) are skipped rather than priced. ladderViolations lists logically impossible orderings in " +
-          "the market's own prices (further threshold priced above a nearer one on the same deadline).";
+          "the market's own prices (further threshold priced above a nearer one on the same deadline)." +
+          incomplete;
 
     const top = divergences[0];
     return {
@@ -193,7 +195,8 @@ export const polymarketDivergence: ToolDef = {
           ? `. ⚠ ${violations.length} impossible ordering(s) in the market's own price ladder`
           : "") +
         "." +
-        (top ? ` Top: "${top.question.slice(0, 60)}" edge ${round(top.edge * 100, 1)}pp.` : ""),
+        (top ? ` Top: "${top.question.slice(0, 60)}" edge ${round(top.edge * 100, 1)}pp.` : "") +
+        incomplete,
       data: {
         coin: market.coin,
         spot: S,

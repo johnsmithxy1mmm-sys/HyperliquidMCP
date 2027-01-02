@@ -16,6 +16,7 @@ import { WhaleTracker } from "./hl/whaleTracker.js";
 import { ScoreSampler } from "./smartmoney/scoreSampler.js";
 import type { Tier, ToolContext } from "./tools/registry.js";
 import { log } from "./logger.js";
+import { BACKGROUND_LANE, runInCall } from "./core/callContext.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -33,16 +34,19 @@ async function main(): Promise<void> {
   const cohortCtx = { config, hl: core.hl, store: core.store } as unknown as ToolContext;
   // Keeps the pool of whale candidates current (no-op unless HL_LEADERBOARD_URL is set).
   const whaleTracker = new WhaleTracker(cohortCtx);
-  const poolReady = new CohortRefresher(config, core.store.cohort).start(() => void whaleTracker.poolLoaded());
-  // Periodic position snapshots, and the cohort ranked from them.
-  whaleTracker.start(poolReady);
-  // Standing-alert engine (evaluates local alerts + builds the track record).
-  new AlertEngine(core.hl, core.store, core.signer, cohortCtx).start();
+  // Timers keep the context they were set in, so all of this work stays in its own queue lane.
+  await runInCall({ lane: BACKGROUND_LANE }, async () => {
+    const poolReady = new CohortRefresher(config, core.store.cohort).start(() => void whaleTracker.poolLoaded());
+    // Periodic position snapshots, and the cohort ranked from them.
+    whaleTracker.start(poolReady);
+    // Standing-alert engine (evaluates local alerts + builds the track record).
+    new AlertEngine(core.hl, core.store, core.signer, cohortCtx).start();
 
-  // Daily score sample for the local calibration record. The first pass is
-  // minutes out and the timers are unref'd, so a short stdio session never
-  // triggers it; set HL_SCORE_SAMPLE_ENABLED=false to opt out entirely.
-  new ScoreSampler(cohortCtx).start();
+    // Daily score sample for the local calibration record. The first pass is
+    // minutes out and the timers are unref'd, so a short stdio session never
+    // triggers it; set HL_SCORE_SAMPLE_ENABLED=false to opt out entirely.
+    new ScoreSampler(cohortCtx).start();
+  });
 
   // A live TWAP holds the process open until it completes. On shutdown the
   // already-submitted child orders are real positions, so report what was left
