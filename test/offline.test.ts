@@ -1649,9 +1649,10 @@ test("a plan another live process is running is left alone, not marked interrupt
   db.prepare(`UPDATE execution_plans SET owner_pid = ?`).run(process.ppid); // owned by a process that is alive
 
   const second = new ExecutionRunner(trading, db);
+  const seen = second.get(plan.id)?.status;
   first.cancel(plan.id);
 
-  assert.equal(second.get(plan.id), undefined);
+  assert.equal(seen, "running");
   assert.equal(second.pending().length, 0, "shutting down the second server must not touch the first one's plan");
 });
 

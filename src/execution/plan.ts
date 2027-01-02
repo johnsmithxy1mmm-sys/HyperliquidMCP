@@ -26,12 +26,12 @@ export interface TwapParams {
  * Sizes are whole lots (10^-szDecimals). The exchange rounds every order to
  * szDecimals, so a 1.5-coin slice of a 0-decimal coin would go out as 2 and
  * ten of them would send 20. Lots are spread so slices differ by at most one
- * lot and sum exactly to totalSize rounded to the lot.
+ * lot and sum exactly to totalSize cut to the lot.
  */
 export function planTwap(p: TwapParams): ChildOrder[] {
   const slices = Math.max(1, Math.floor(p.slices));
   const perLot = 10 ** p.szDecimals;
-  const lots = Math.round(p.totalSize * perLot);
+  const lots = wholeLots(p.totalSize, p.szDecimals);
   if (!(lots > 0)) return [];
   const base = Math.floor(lots / slices);
   const extra = lots % slices;

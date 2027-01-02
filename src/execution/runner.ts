@@ -14,14 +14,19 @@ import type Database from "better-sqlite3";
 import type { TradingService, OrderParams } from "../trading/exchange.js";
 import type { ChildOrder } from "./plan.js";
 import { CopyLedger } from "./copyLedger.js";
+import { ToolError } from "../core/errors.js";
 import { log } from "../logger.js";
 
-export type PlanStatus = "planned" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+/** "partial": it ran to the end, but not every slice is known to have filled whole. */
+export type PlanStatus = "planned" | "running" | "completed" | "partial" | "failed" | "cancelled" | "interrupted";
 
 export interface ChildResult {
   index: number;
   size: number;
-  status: "pending" | "submitted" | "error";
+  /** "submitted": filled whole. "unknown": sent, and nobody confirmed what became of it. */
+  status: "pending" | "sending" | "submitted" | "partial" | "unknown" | "error";
+  /** What the exchange said it filled. */
+  filledSz?: number;
   detail?: string;
 }
 
@@ -51,15 +56,33 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** Consecutive failed slices after which a live plan stops firing the rest. */
+/** Consecutive failed or unconfirmed slices after which a live plan stops firing the rest. */
 const MAX_CONSECUTIVE_CHILD_ERRORS = 3;
+
+/** A slice later than this was held up by a sleeping machine, not by a slow answer: the plan stops. */
+const MAX_SLICE_DELAY_MS = 30_000;
+const LATE_NOTE =
+  "A slice came due more than 30 s late (the computer slept?), so the plan stopped: the slices left were timed for another market. " +
+  "Check positions before starting a new one.";
+
+/** A live plan of this process. */
+interface Run {
+  plan: ExecutionPlan;
+  order: Omit<OrderParams, "sz" | "tif">;
+  children: ChildOrder[];
+  next: number;
+  errors: number;
+  timer?: NodeJS.Timeout;
+}
 
 export class ExecutionRunner {
   /** Positions hl_copy_wallet opened. */
   readonly copied: CopyLedger;
+  /** Plans this process started; the others are read from the DB when asked for. */
   private readonly plans = new Map<string, ExecutionPlan>();
-  private readonly timers = new Map<string, NodeJS.Timeout[]>();
-  private readonly consecutiveErrors = new Map<string, number>();
+  private readonly runs = new Map<string, Run>();
+  private readonly inFlight = new Set<Promise<void>>();
+  private stopping = false;
 
   constructor(
     private readonly trading: TradingService,
@@ -74,18 +97,10 @@ export class ExecutionRunner {
         owner_pid  INTEGER NOT NULL,
         plan       TEXT NOT NULL
       );
+      -- Apart from the plan: only its own process writes that row.
+      CREATE TABLE IF NOT EXISTS execution_cancels (plan_id TEXT PRIMARY KEY);
     `);
-    const rows = db.prepare(`SELECT plan, owner_pid FROM execution_plans`).all() as Array<{ plan: string; owner_pid: number }>;
-    for (const row of rows) {
-      const plan = JSON.parse(row.plan) as ExecutionPlan;
-      if (plan.status === "running") {
-        // Another stdio server on the same DB is still sending it: not ours to touch.
-        if (row.owner_pid !== process.pid && isAlive(row.owner_pid)) continue;
-        // Its process died mid-plan.
-        this.interrupt(plan);
-      }
-      this.plans.set(plan.id, plan);
-    }
+    this.list(); // marks the plans whose process died
   }
 
   private save(plan: ExecutionPlan): void {
@@ -99,28 +114,64 @@ export class ExecutionRunner {
     }
   }
 
-  private interrupt(plan: ExecutionPlan): void {
+  private interrupt(plan: ExecutionPlan, note = INTERRUPTED_NOTE): void {
     plan.status = "interrupted";
-    plan.note = INTERRUPTED_NOTE;
+    plan.note = note;
     this.save(plan);
+  }
+
+  /** A plan another process wrote, as it stands now. */
+  private fromRow(row: { plan: string; owner_pid: number }): ExecutionPlan {
+    const plan = JSON.parse(row.plan) as ExecutionPlan;
+    if (plan.status !== "running") return plan;
+    if (row.owner_pid === process.pid || !isAlive(row.owner_pid)) {
+      // Its process died mid-plan.
+      for (const c of plan.children) if (c.status === "sending") c.status = "unknown";
+      this.interrupt(plan);
+    } else if (this.cancelRequested(plan.id)) {
+      plan.status = "cancelled"; // its process looks before every slice
+    }
+    return plan;
+  }
+
+  private cancelRequested(id: string): boolean {
+    return this.db?.prepare(`SELECT 1 FROM execution_cancels WHERE plan_id = ?`).get(id) !== undefined;
   }
 
   get(id: string): ExecutionPlan | undefined {
-    return this.plans.get(id);
+    const own = this.plans.get(id);
+    if (own) return own;
+    const row = this.db?.prepare(`SELECT plan, owner_pid FROM execution_plans WHERE id = ?`).get(id);
+    return row ? this.fromRow(row as { plan: string; owner_pid: number }) : undefined;
   }
 
   list(): ExecutionPlan[] {
-    return [...this.plans.values()].sort((a, b) => b.createdAt - a.createdAt);
+    const rows = (this.db?.prepare(`SELECT id, plan, owner_pid FROM execution_plans`).all() ?? []) as Array<{
+      id: string;
+      plan: string;
+      owner_pid: number;
+    }>;
+    const others = rows.filter((row) => !this.plans.has(row.id)).map((row) => this.fromRow(row));
+    return [...this.plans.values(), ...others].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   cancel(id: string): boolean {
-    const plan = this.plans.get(id);
+    const plan = this.get(id);
     if (!plan) return false;
-    for (const t of this.timers.get(id) ?? []) clearTimeout(t);
-    this.timers.delete(id);
-    if (plan.status === "planned" || plan.status === "running") plan.status = "cancelled";
-    this.save(plan);
+    if (!this.plans.has(id)) {
+      if (plan.status === "running") this.db?.prepare(`INSERT OR IGNORE INTO execution_cancels (plan_id) VALUES (?)`).run(id);
+      return true;
+    }
+    this.end(plan, plan.status === "planned" || plan.status === "running" ? "cancelled" : plan.status);
     return true;
+  }
+
+  /** No further slice of the plan goes out; one in flight still records its result. */
+  private end(plan: ExecutionPlan, status: PlanStatus): void {
+    clearTimeout(this.runs.get(plan.id)?.timer);
+    this.runs.delete(plan.id);
+    plan.status = status;
+    this.save(plan);
   }
 
   /**
@@ -135,6 +186,7 @@ export class ExecutionRunner {
     children: ChildOrder[];
     live: boolean;
   }): ExecutionPlan {
+    if (args.live && this.stopping) throw new ToolError("shutting_down", "The server is stopping; nothing was scheduled.");
     const id = randomUUID();
     const plan: ExecutionPlan = {
       id,
@@ -150,63 +202,81 @@ export class ExecutionRunner {
     this.save(plan);
     if (!args.live) return plan;
 
-    const timers: NodeJS.Timeout[] = [];
-    for (const child of args.children) {
-      // Deliberately NOT unref'd. An unref'd timer lets the process exit with
-      // child orders still pending, leaving a half-filled position and no
-      // record of it — the plan lives only in memory. A live execution must
-      // hold the process open until it finishes or is cancelled.
-      timers.push(setTimeout(() => void this.fireChild(plan, child, args), child.atOffsetMs));
-    }
-    this.timers.set(id, timers);
+    const { coin, isBuy, reduceOnly } = args;
+    const run: Run = { plan, order: { coin, isBuy, reduceOnly }, children: args.children, next: 0, errors: 0 };
+    this.runs.set(id, run);
+    this.arm(run);
     return plan;
   }
 
-  private async fireChild(
-    plan: ExecutionPlan,
-    child: ChildOrder,
-    args: { coin: string; isBuy: boolean; reduceOnly: boolean },
-  ): Promise<void> {
-    if (plan.status === "cancelled") return;
-    // Look up by index property, not array position — robust to any planner
-    // that filters/reorders children.
-    const slot = plan.children.find((s) => s.index === child.index);
-    if (!slot) return;
-    const params: OrderParams = {
-      coin: args.coin,
-      isBuy: args.isBuy,
-      sz: child.size,
-      reduceOnly: args.reduceOnly,
-      tif: "Ioc",
-    };
-    try {
-      const res = await this.trading.placeOrder(params, { confirm: true, dryRun: false });
-      slot.status = res.mode === "submitted" ? "submitted" : "error";
-      slot.detail = res.mode === "submitted" ? undefined : res.reason;
-    } catch (err) {
-      slot.status = "error";
-      slot.detail = err instanceof Error ? err.message : String(err);
-      log.warn("execution child failed", { plan: plan.id, index: child.index, err: slot.detail });
-    }
-    // The same rejection (margin, blocked, bad market) usually repeats for
-    // every slice; stop instead of firing the rest of the plan into it.
-    const errors = slot.status === "error" ? (this.consecutiveErrors.get(plan.id) ?? 0) + 1 : 0;
-    this.consecutiveErrors.set(plan.id, errors);
-    if (errors >= MAX_CONSECUTIVE_CHILD_ERRORS && plan.status === "running") {
-      this.cancel(plan.id);
-      plan.status = "failed";
-      this.save(plan);
-      log.warn("execution plan stopped after consecutive failures", { plan: plan.id, errors });
+  /** One timer at a time: after a sleep a timer per slice would fire them all at once. */
+  private arm(run: Run): void {
+    const due = run.plan.createdAt + run.children[run.next].atOffsetMs;
+    // Deliberately NOT unref'd: an unref'd timer lets the process exit with
+    // child orders still pending. server-stdio stops the plans when the client leaves.
+    run.timer = setTimeout(() => {
+      const fired = this.fireNext(run, due).catch((err: unknown) => {
+        log.error("execution plan stopped on an internal error", { plan: run.plan.id, err: String(err) });
+        this.end(run.plan, "failed");
+      });
+      this.inFlight.add(fired);
+      void fired.then(() => this.inFlight.delete(fired));
+    }, Math.max(0, due - Date.now()));
+  }
+
+  private async fireNext(run: Run, due: number): Promise<void> {
+    const { plan, children } = run;
+    if (plan.status !== "running") return;
+    if (Date.now() - due > MAX_SLICE_DELAY_MS) {
+      plan.note = LATE_NOTE;
+      this.end(plan, "interrupted");
+      log.warn("execution plan stopped: slice late", { plan: plan.id, lateMs: Date.now() - due });
       return;
     }
-    // finalize when all children resolved
-    if (plan.children.every((c) => c.status !== "pending")) {
-      plan.status = plan.children.some((c) => c.status === "error") ? "failed" : "completed";
-      // Release the handles so a finished plan no longer holds the process open.
-      for (const t of this.timers.get(plan.id) ?? []) clearTimeout(t);
-      this.timers.delete(plan.id);
-    }
+    const child = children[run.next++];
+    const slot = plan.children.find((s) => s.index === child.index) as ChildResult;
+    // Saved before looking for a cancel: whoever cancels sees this slice as sent, or stops it.
+    slot.status = "sending";
     this.save(plan);
+    if (this.cancelRequested(plan.id)) {
+      slot.status = "pending";
+      this.end(plan, "cancelled");
+      return;
+    }
+    const sent = await this.send(run.order, child.size);
+    Object.assign(slot, sent);
+    const failed = sent.status === "error" || sent.status === "unknown";
+    if (failed) log.warn("execution child failed", { plan: plan.id, index: child.index, err: slot.detail });
+    // Cancelled or interrupted while this slice was in flight: only its result is news.
+    if ((plan.status as PlanStatus) !== "running") return this.save(plan);
+
+    // The same rejection (margin, blocked, bad market) usually repeats for
+    // every slice; stop instead of firing the rest of the plan into it.
+    run.errors = failed ? run.errors + 1 : 0;
+    if (run.errors >= MAX_CONSECUTIVE_CHILD_ERRORS) {
+      this.end(plan, "failed");
+      log.warn("execution plan stopped after consecutive failures", { plan: plan.id, errors: run.errors });
+      return;
+    }
+    if (run.next < children.length) {
+      this.save(plan);
+      this.arm(run);
+      return;
+    }
+    const all = plan.children.map((c) => c.status);
+    this.end(plan, all.every((st) => st === "submitted") ? "completed" : all.every((st) => st === "error") ? "failed" : "partial");
+  }
+
+  private async send(order: Run["order"], sz: number): Promise<Pick<ChildResult, "status" | "filledSz" | "detail">> {
+    try {
+      const res = await this.trading.placeOrder({ ...order, sz, tif: "Ioc" }, { confirm: true, dryRun: false });
+      if (res.mode !== "submitted") return { status: "error", detail: res.reason };
+      const filledSz = res.fill?.filledSz ?? undefined;
+      return { status: filledSz !== undefined && filledSz < sz ? "partial" : "submitted", ...(filledSz === undefined ? {} : { filledSz }) };
+    } catch (err) {
+      const unknown = err instanceof ToolError && err.code === "submission_unknown";
+      return { status: unknown ? "unknown" : "error", detail: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   /** Plans with child orders still scheduled. */
@@ -217,21 +287,31 @@ export class ExecutionRunner {
   }
 
   /**
-   * Cancel every in-flight plan and report what was left unfilled.
+   * Stop every plan and report what was left unfilled; no live plan starts after this.
    *
    * Called on shutdown: the already-submitted children are real positions on
    * the exchange, so the operator has to be told what the plan did NOT finish.
    * The plan is stored as interrupted, not cancelled: the user did not stop it.
    */
-  cancelAllPending(): Array<{ id: string; coin: string; side: string; submitted: number; unfilled: number }> {
-    const out = [];
-    for (const plan of this.pending()) {
-      const submitted = plan.children.filter((c) => c.status === "submitted").length;
-      const unfilled = plan.children.filter((c) => c.status === "pending").length;
-      this.cancel(plan.id);
-      this.interrupt(plan);
-      out.push({ id: plan.id, coin: plan.coin, side: plan.side, submitted, unfilled });
-    }
-    return out;
+  cancelAllPending(): Array<{ id: string; coin: string; side: string; submitted: number; inFlight: number; unfilled: number }> {
+    this.stopping = true;
+    return this.pending().map((plan) => {
+      const count = (...statuses: Array<ChildResult["status"]>): number => plan.children.filter((c) => statuses.includes(c.status)).length;
+      plan.note = INTERRUPTED_NOTE;
+      this.end(plan, "interrupted");
+      return {
+        id: plan.id,
+        coin: plan.coin,
+        side: plan.side,
+        submitted: count("submitted", "partial", "unknown"),
+        inFlight: count("sending"),
+        unfilled: count("pending"),
+      };
+    });
+  }
+
+  /** Resolves once the slices already sent have their result. */
+  async settled(): Promise<void> {
+    while (this.inFlight.size > 0) await Promise.allSettled(this.inFlight);
   }
 }

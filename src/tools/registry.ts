@@ -185,7 +185,7 @@ function trialEligible(def: ToolDef): boolean {
 function callContextFor(def: ToolDef, ctx: ToolContext, signal?: AbortSignal): CallContext {
   const lane =
     ctx.subject && ctx.subject !== "anon" ? ctx.subject : ctx.clientIp ? ipBucket(ctx.clientIp) : "local";
-  // An order, and the slices a TWAP sends later, must not depend on the client staying connected.
+  // An order on its way must be seen through even if the client cancels the call; server-stdio stops a TWAP when it leaves.
   return def.tier === "trading" ? { lane } : { lane, signal };
 }
 

@@ -6,7 +6,8 @@ import { accountEquityFor, type AccountEquity } from "../../hl/unifiedAccount.js
 import type { NormalizedPosition } from "../../hl/account.js";
 import { assertAddress, round } from "../../core/format.js";
 import { planTwap, planMirror, type MirrorOrder } from "../../execution/plan.js";
-import { MIN_ORDER_USD, type TradingService } from "../../trading/exchange.js";
+import { MIN_ORDER_USD, assertTradable, marketOrderPx, orderNotionalUsd, type TradingService } from "../../trading/exchange.js";
+import { formatPrice } from "../../trading/signing.js";
 import type { CopyLedger } from "../../execution/copyLedger.js";
 import { log } from "../../logger.js";
 
@@ -21,6 +22,9 @@ function requireExecution(ctx: ToolContext) {
   return { execution: ctx.execution, trading: ctx.trading };
 }
 
+/** Closer together the slices are one big market order, which is what a TWAP is meant to avoid. */
+const MIN_SLICE_GAP_S = 30;
+
 export const twapOrder: ToolDef = {
   name: "hl_twap_order",
   tier: "trading",
@@ -28,9 +32,10 @@ export const twapOrder: ToolDef = {
   description:
     "Accumulate/reduce a position by slicing it into evenly-spaced child orders over a duration (TWAP), minimizing " +
     "market impact, with the builder code on every child. Dry-run returns the schedule; live schedules it and returns " +
-    "a plan id (poll with hl_execution_status). A live plan keeps the server process alive until every slice has " +
-    "fired. If the process stops mid-run, the already-submitted slices remain open on the exchange and the " +
-    "remainder is not sent; after a restart hl_execution_status shows the plan as interrupted. " +
+    "a plan id (poll with hl_execution_status). The plan runs only while this client stays connected: if it " +
+    "disconnects, the server stops or the computer sleeps through a slice, the slices already sent remain as positions, " +
+    "the rest is never sent, and hl_execution_status shows the plan as interrupted. " +
+    "HL_MAX_ORDER_NOTIONAL_USD caps the whole plan (not reduce-only ones), and slices are at least 30 seconds apart. " +
     EXEC_DISCLAIMER,
   inputSchema: {
     coin: z.string(),
@@ -53,6 +58,7 @@ export const twapOrder: ToolDef = {
   run: async (args, ctx) => {
     const { execution, trading } = requireExecution(ctx);
     const market = await resolveMarket(ctx.hl, String(args.coin));
+    assertTradable(market);
     const slices = args.slices as number;
     const children = planTwap({
       totalSize: args.totalSize as number,
@@ -69,19 +75,38 @@ export const twapOrder: ToolDef = {
         { lots: children.length, szDecimals: market.szDecimals },
       );
     }
-    // Each slice meets the per-order cap at fire time; refuse now rather than
-    // schedule a plan whose slices would all be rejected mid-run.
-    const largestSliceUsd = Math.max(...children.map((c) => c.size)) * market.markPx;
-    if (args.reduceOnly !== true && largestSliceUsd > ctx.config.maxOrderNotionalUsd) {
+    const gapS = slices > 1 ? ((args.durationMinutes as number) * 60) / (slices - 1) : Infinity;
+    if (gapS < MIN_SLICE_GAP_S) {
+      throw new ToolError(
+        "bad_plan",
+        `${slices} slices over ${args.durationMinutes} minutes are ${round(gapS, 1)} s apart; they must be at least ${MIN_SLICE_GAP_S} seconds apart. ` +
+          `Use fewer slices or a longer duration.`,
+        { gapSeconds: round(gapS, 1), minGapSeconds: MIN_SLICE_GAP_S },
+      );
+    }
+    // Each slice meets the limits of a single order at fire time; refuse now,
+    // at the price it would be sent at, rather than mid-run. The cap holds for
+    // the plan as a whole: slicing must not be a way around it.
+    const isBuy = args.side === "buy";
+    const px = Number(formatPrice(marketOrderPx(market, isBuy), market.szDecimals, true));
+    const planUsd = orderNotionalUsd(market, children.reduce((a, c) => a + c.size, 0), px);
+    const sliceUsd = orderNotionalUsd(market, Math.min(...children.map((c) => c.size)), px);
+    if (args.reduceOnly !== true && planUsd > ctx.config.maxOrderNotionalUsd) {
       throw new ToolError(
         "order_too_large",
-        `Each slice is ~$${Math.round(largestSliceUsd)}, above the $${ctx.config.maxOrderNotionalUsd} per-order cap ` +
-          `(HL_MAX_ORDER_NOTIONAL_USD). Use more slices or a smaller totalSize.`,
-        { sliceNotionalUsd: largestSliceUsd, capUsd: ctx.config.maxOrderNotionalUsd },
+        `The whole plan is ~$${Math.round(planUsd)}, above the $${ctx.config.maxOrderNotionalUsd} cap ` +
+          `(HL_MAX_ORDER_NOTIONAL_USD). Use a smaller totalSize.`,
+        { planNotionalUsd: planUsd, capUsd: ctx.config.maxOrderNotionalUsd },
+      );
+    }
+    if (args.reduceOnly !== true && sliceUsd < MIN_ORDER_USD) {
+      throw new ToolError(
+        "order_too_small",
+        `A slice is ~$${round(sliceUsd, 2)}, below Hyperliquid's $${MIN_ORDER_USD} minimum per order. Use fewer slices.`,
+        { sliceNotionalUsd: sliceUsd, minUsd: MIN_ORDER_USD },
       );
     }
 
-    const isBuy = args.side === "buy";
     const live = args.confirm === true && args.dryRun !== true;
     if (!live) {
       return {
@@ -91,7 +116,7 @@ export const twapOrder: ToolDef = {
     }
     // Say so now: a plan that cannot submit would report "scheduled" and then
     // fail every slice in the background.
-    const gate = trading.canSubmit(Boolean(dexOf(market.coin)));
+    const gate = trading.canSubmit(Boolean(dexOf(market.coin)) && args.reduceOnly !== true);
     if (!gate.ok) {
       return {
         summary: `TWAP not scheduled: ${gate.reason}.`,
@@ -419,7 +444,10 @@ export const executionStatus: ToolDef = {
   name: "hl_execution_status",
   tier: "trading",
   title: "Execution status",
-  description: "Status of TWAP/execution plans: child order progress. Pass planId for one plan, or omit to list all.",
+  description:
+    "Status of TWAP/execution plans, those of other local servers on the same database included. Each child is pending, " +
+    "sending, submitted (filled whole), partial (see filledSz), unknown (sent but not confirmed: check positions) or " +
+    "error. Pass planId for one plan, or omit to list all.",
   inputSchema: { planId: z.string().optional() },
   outputSchema: { plans: z.array(z.record(z.string(), z.any())) },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -440,21 +468,34 @@ export const cancelExecution: ToolDef = {
   tier: "trading",
   title: "Cancel execution plan",
   description:
-    "Stop a running TWAP/execution plan: slices not yet fired are dropped. Slices already submitted stay on the " +
-    "exchange; close them with hl_close_position if needed.",
+    "Stop a running TWAP/execution plan: slices not yet fired are dropped. Slices already submitted, and one in flight, " +
+    "stay on the exchange; close them with hl_close_position if needed.",
   inputSchema: { planId: z.string() },
-  outputSchema: { planId: z.string(), status: z.string(), submitted: z.number(), dropped: z.number() },
+  outputSchema: {
+    planId: z.string(),
+    status: z.string(),
+    submitted: z.number(),
+    inFlight: z.number(),
+    unknown: z.number(),
+    dropped: z.number(),
+  },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   run: async (args, ctx) => {
     const { execution } = requireExecution(ctx);
     const planId = String(args.planId);
     if (!execution.cancel(planId)) throw new ToolError("not_found", `No execution plan ${planId}.`);
     const plan = execution.get(planId);
-    const submitted = plan?.children.filter((c) => c.status === "submitted").length ?? 0;
-    const dropped = plan?.children.filter((c) => c.status === "pending").length ?? 0;
+    const count = (...statuses: string[]): number => plan?.children.filter((c) => statuses.includes(c.status)).length ?? 0;
+    const submitted = count("submitted", "partial");
+    const inFlight = count("sending");
+    const unknown = count("unknown");
+    const dropped = count("pending");
     return {
-      summary: `Plan ${planId.slice(0, 8)}…: ${plan?.status}. ${submitted} slice(s) already submitted, ${dropped} dropped.`,
-      data: { planId, status: plan?.status ?? "unknown", submitted, dropped },
+      summary:
+        `Plan ${planId.slice(0, 8)}…: ${plan?.status}. ${submitted} slice(s) already submitted, ${dropped} dropped.` +
+        (inFlight > 0 ? ` ${inFlight} in flight: it may still fill, see hl_execution_status.` : "") +
+        (unknown > 0 ? ` ${unknown} not confirmed: check positions.` : ""),
+      data: { planId, status: plan?.status ?? "unknown", submitted, inFlight, unknown, dropped },
     };
   },
 };
