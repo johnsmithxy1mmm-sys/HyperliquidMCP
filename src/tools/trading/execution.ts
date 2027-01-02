@@ -6,8 +6,7 @@ import { accountEquityFor, type AccountEquity } from "../../hl/unifiedAccount.js
 import type { NormalizedPosition } from "../../hl/account.js";
 import { assertAddress, round } from "../../core/format.js";
 import { planTwap, planMirror, type MirrorOrder } from "../../execution/plan.js";
-import { MIN_ORDER_USD, assertTradable, marketOrderPx, orderNotionalUsd, type TradingService } from "../../trading/exchange.js";
-import { formatPrice } from "../../trading/signing.js";
+import { MIN_ORDER_USD, assertTradable, marketOrderUsd, type TradingService } from "../../trading/exchange.js";
 import type { CopyLedger } from "../../execution/copyLedger.js";
 import { log } from "../../logger.js";
 
@@ -88,9 +87,8 @@ export const twapOrder: ToolDef = {
     // at the price it would be sent at, rather than mid-run. The cap holds for
     // the plan as a whole: slicing must not be a way around it.
     const isBuy = args.side === "buy";
-    const px = Number(formatPrice(marketOrderPx(market, isBuy), market.szDecimals, true));
-    const planUsd = orderNotionalUsd(market, children.reduce((a, c) => a + c.size, 0), px);
-    const sliceUsd = orderNotionalUsd(market, Math.min(...children.map((c) => c.size)), px);
+    const planUsd = marketOrderUsd(market, isBuy, children.reduce((a, c) => a + c.size, 0));
+    const sliceUsd = marketOrderUsd(market, isBuy, Math.min(...children.map((c) => c.size)));
     if (args.reduceOnly !== true && planUsd > ctx.config.maxOrderNotionalUsd) {
       throw new ToolError(
         "order_too_large",
@@ -178,7 +176,7 @@ function planCopy(args: {
   const mine = input(held);
   const orders = planMirror(input(wanted), args.myEquity, args.source.equity, scale, mine, (coin) => (markets.get(coin) as MarketRow).szDecimals)
     // The exchange takes an order below its minimum only to close a position whole.
-    .filter((o) => o.desiredSzi === 0 || o.size * (markets.get(o.coin) as MarketRow).markPx >= MIN_ORDER_USD)
+    .filter((o) => o.desiredSzi === 0 || marketOrderUsd(markets.get(o.coin) as MarketRow, o.isBuy, o.size) >= MIN_ORDER_USD)
     .sort((a, b) => exposureChange(a) - exposureChange(b));
   // A held coin that is off by less than an order can be is as close as it gets; one never opened is a gap.
   for (const p of wanted) {

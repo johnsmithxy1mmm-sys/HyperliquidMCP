@@ -183,6 +183,20 @@ test("a plan run by another process is visible, and can be cancelled from here",
   assert.equal(other.get(plan.id)?.status, "cancelled");
 });
 
+test("a slice on its way when its process was killed is 'unknown' afterwards, not in flight for good", async () => {
+  const { v, db, runner, run } = setup();
+  v.onOrder = async (_order, apply) => { await sleep(100); return apply(); };
+  const plan = run(2, 10_000);
+  await sleep(20);
+  runner.cancelAllPending(); // stopping, and the client kills the process before the answer comes
+
+  const after = new ExecutionRunner(v.trading, db).get(plan.id);
+  await sleep(120);
+
+  assert.equal(after?.status, "interrupted");
+  assert.deepEqual(after?.children.map((c) => c.status), ["unknown", "pending"]);
+});
+
 /** The exchange inside the child process: BTC at $50,000, every order filled whole after 500 ms. */
 const EXCHANGE = `
   globalThis.fetch = async (_url, init) => {

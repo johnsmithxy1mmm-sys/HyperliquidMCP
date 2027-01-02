@@ -285,6 +285,24 @@ test("an order refused for want of a builder approval says how to give it", asyn
   await assert.rejects(v.trading.placeOrder(buy("BTC", 0.1), LIVE), code("order_rejected", /hl_approve_builder_fee_guide/));
 });
 
+// ---- what an order is worth ---------------------------------------------------
+
+test("a buy limit below the market counts at its own price, for the cap and for the minimum", async () => {
+  const limit = (sz: number, limitPx: number) => ({ coin: "BTC", isBuy: true, sz, limitPx, reduceOnly: false, tif: "Gtc" as const });
+
+  assert.equal((await venue().trading.placeOrder(limit(0.3, 30_000), PREVIEW)).mode, "dry_run"); // $9,000, and it never pays more
+  await assert.rejects(venue().trading.placeOrder(limit(0.0003, 30_000), PREVIEW), code("order_too_small")); // $9
+});
+
+test("an order found as filled, with a part of it left, is reported by what was filled", async () => {
+  const v = venue();
+  v.onOrder = (_order, apply) => { apply(0.04); return down(); };
+  v.onInfo = (body) =>
+    body.type === "orderStatus" ? { status: "order", order: { order: { sz: "0.06", origSz: "0.1", oid: 7 }, status: "filled" } } : undefined;
+
+  assert.equal((await v.trading.placeOrder(buy("BTC", 0.1), LIVE)).fill?.filledSz, 0.04);
+});
+
 // ---- arguments, through a real server --------------------------------------
 
 async function connected(v: Venue): Promise<Client> {

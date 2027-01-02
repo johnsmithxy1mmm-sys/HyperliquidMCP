@@ -123,12 +123,13 @@ export class ExecutionRunner {
   /** A plan another process wrote, as it stands now. */
   private fromRow(row: { plan: string; owner_pid: number }): ExecutionPlan {
     const plan = JSON.parse(row.plan) as ExecutionPlan;
-    if (plan.status !== "running") return plan;
     if (row.owner_pid === process.pid || !isAlive(row.owner_pid)) {
-      // Its process died mid-plan.
-      for (const c of plan.children) if (c.status === "sending") c.status = "unknown";
-      this.interrupt(plan);
-    } else if (this.cancelRequested(plan.id)) {
+      // Its process is gone: nobody will record what became of a slice it was sending.
+      const lost = plan.children.filter((c) => c.status === "sending");
+      for (const c of lost) c.status = "unknown";
+      if (plan.status === "running") this.interrupt(plan);
+      else if (lost.length > 0) this.save(plan);
+    } else if (plan.status === "running" && this.cancelRequested(plan.id)) {
       plan.status = "cancelled"; // its process looks before every slice
     }
     return plan;

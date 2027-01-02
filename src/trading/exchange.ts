@@ -88,11 +88,16 @@ export function marketOrderPx(market: MarketRow, isBuy: boolean, slippageBps = S
 }
 
 /**
- * What an order is worth against a limit. A sell limit far below the market still
- * fills at the market, so the mark counts when it is above the order's price.
+ * What an order may be worth when it fills. A sell limit far below the market still
+ * fills at the market, so the mark counts when it is higher; a buy never pays above its price.
  */
-export function orderNotionalUsd(market: MarketRow, sz: number, px: number): number {
-  return sz * Math.max(px, market.markPx);
+export function orderNotionalUsd(market: MarketRow, isBuy: boolean, sz: number, px: number): number {
+  return sz * (isBuy ? px : Math.max(px, market.markPx));
+}
+
+/** The same for a market order, at the very price it is sent at. */
+export function marketOrderUsd(market: MarketRow, isBuy: boolean, sz: number): number {
+  return orderNotionalUsd(market, isBuy, sz, Number(formatPrice(marketOrderPx(market, isBuy), market.szDecimals, true)));
 }
 
 export function assertTradable(market: MarketRow): void {
@@ -280,7 +285,7 @@ export class TradingService {
     // Operator cap, checked in preview too: confirm/dryRun come from the model,
     // so a prompt-injected agent must not be able to size an order freely.
     // Reduce-only is exempt so a position can always be closed.
-    const notionalUsd = orderNotionalUsd(market, Number(order.s), Number(order.p));
+    const notionalUsd = orderNotionalUsd(market, params.isBuy, Number(order.s), Number(order.p));
     if (!params.reduceOnly && notionalUsd > this.config.maxOrderNotionalUsd) {
       throw new ToolError(
         "order_too_large",
@@ -464,10 +469,12 @@ export class TradingService {
       });
       if (found?.status !== "order" || !found.order) continue;
       const { status, order: known } = found.order;
-      if (/rejected$/i.test(status)) {
+      // `sz` is what is left of `origSz`.
+      const gone = round(num(known.origSz) - num(known.sz), 8);
+      const filledSz = status === "filled" && gone <= 0 ? num(known.origSz) : gone;
+      if (/rejected$/i.test(status) && filledSz <= 0) {
         throw new ToolError("order_rejected", `Order rejected by Hyperliquid: ${status}`, { errors: [status], cloid: order.c });
       }
-      const filledSz = status === "filled" ? num(known.origSz) : round(num(known.origSz) - num(known.sz), 8);
       return { response: found, fill: { requestedSz: Number(order.s), filledSz, avgPx: null, resting: status === "open" } };
     }
     throw new ToolError(
