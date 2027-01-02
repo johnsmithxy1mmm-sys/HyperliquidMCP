@@ -12,6 +12,7 @@
 import { keccak256, hexToBytes, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { encode as msgpackEncode } from "@msgpack/msgpack";
+import { wholeLots } from "../core/format.js";
 
 export interface Signature {
   r: Hex;
@@ -82,10 +83,9 @@ export function addressForKey(privateKey: string): string {
   return privateKeyToAccount(pk).address;
 }
 
-/** Round size to szDecimals and stringify (Hyperliquid wire format). */
+/** Cut size to szDecimals, never up, and stringify (Hyperliquid wire format). */
 export function formatSize(sz: number, szDecimals: number): string {
-  const f = 10 ** szDecimals;
-  return trimZeros((Math.round(sz * f) / f).toFixed(szDecimals));
+  return trimZeros((wholeLots(sz, szDecimals) / 10 ** szDecimals).toFixed(szDecimals));
 }
 
 /**

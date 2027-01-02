@@ -196,7 +196,8 @@ export function registerTool(server: McpServer, def: ToolDef, ctx: ToolContext):
     {
       title: def.title,
       description: describeFor(def, ctx),
-      inputSchema: def.inputSchema,
+      // A dropped `stopLoss` would leave an agent sure that its stop is in place.
+      inputSchema: def.tier === "trading" ? z.strictObject(def.inputSchema) : def.inputSchema,
       // Declared loosely: SDK clients check errors and invoices against this schema
       // too, and would throw instead of returning them. The strict check of a
       // successful result is ours, below.

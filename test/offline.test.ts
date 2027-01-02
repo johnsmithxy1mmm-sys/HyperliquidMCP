@@ -67,8 +67,8 @@ import { PolymarketClient } from "../src/polymarket/client.js";
 import { vaultScreener } from "../src/tools/premium/vaultScreener.js";
 import { buildPaymentRequirements, verifyPayment } from "../src/billing/x402.js";
 
-test("formatSize rounds to szDecimals", () => {
-  assert.equal(formatSize(1.23456789, 3), "1.235");
+test("formatSize cuts to szDecimals, never rounding up", () => {
+  assert.equal(formatSize(1.23456789, 3), "1.234");
   assert.equal(formatSize(10, 2), "10");
   assert.equal(formatSize(0.5, 4), "0.5");
 });
@@ -1490,6 +1490,8 @@ function tradingCtx(szDecimals: number, execution: unknown = {}) {
       { universe: [{ name: "BTC", szDecimals, maxLeverage: 40 }] },
       [{ markPx: "60000", midPx: "60000", prevDayPx: "60000", funding: "0", oraclePx: "60000", openInterest: "0", dayNtlVlm: "0" }],
     ],
+    forgetAccount: () => undefined,
+    userAbstraction: async () => "default",
   };
   return { hl, mode: "stdio", trading: {}, execution } as unknown as ToolContext;
 }
@@ -2349,6 +2351,7 @@ function hip3Hl(extra: Record<string, unknown> = {}) {
       dex === "xyz" ? [{ universe: [{ name: "xyz:XYZ100", szDecimals: 4, maxLeverage: 20 }] }, [ctxRow("29800")]] : [{ universe: [] }, []],
     perpDexs: async () => [null, { name: "xyz" }],
     userAbstraction: async () => "default",
+    forgetAccount: () => undefined,
     ...extra,
   } as unknown as HyperliquidClient;
 }
@@ -2808,13 +2811,18 @@ test("the HIP-3 asset id uses both the dex's place in perpDexs and the coin's pl
   assert.equal(sent[0].action.orders[0].a, 120_001, "the signed and submitted order carries the same id");
 });
 
-test("cancelling a HIP-3 order uses its asset id and is gated like an order", async () => {
-  const preview = await hip3Trading({ hl: twoDexHl() }).cancelOrder("abc:ABC2", 42, { confirm: false, dryRun: true });
-  const live = await hip3Trading({ hl: twoDexHl() }).cancelOrder("abc:ABC2", 42, { confirm: true, dryRun: false });
+test("cancelling a HIP-3 order uses its asset id, and needs no HL_ENABLE_HIP3_TRADING: it opens nothing", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } }))) as typeof fetch;
+  try {
+    const live = await hip3Trading({ hl: twoDexHl() }).cancelOrder("abc:ABC2", 42, { confirm: true, dryRun: false });
 
-  assert.deepEqual((preview.action as { cancels: unknown[] }).cancels, [{ a: 120_001, o: 42 }]);
-  assert.equal(live.mode, "blocked");
-  assert.match(String(live.reason), /HL_ENABLE_HIP3_TRADING/);
+    assert.deepEqual((live.action as { cancels: unknown[] }).cancels, [{ a: 120_001, o: 42 }]);
+    assert.equal(live.mode, "submitted");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("the client cache drops expired entries instead of holding them until it is full", () => {

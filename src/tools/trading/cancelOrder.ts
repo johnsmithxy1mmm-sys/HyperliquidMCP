@@ -11,7 +11,7 @@ export const cancelOrder: ToolDef = {
     "dryRun=false to submit. Analytics/execution helper, not investment advice.",
   inputSchema: {
     coin: z.string().describe("Perp coin symbol of the order."),
-    oid: z.number().int().describe("Order id (from hl_get_open_orders)."),
+    oid: z.number().int().positive().describe("Order id (from hl_get_open_orders)."),
     confirm: z.boolean().default(false),
     dryRun: z.boolean().default(true),
   },

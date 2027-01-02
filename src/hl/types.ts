@@ -139,6 +139,13 @@ export interface OpenOrder {
   isTrigger?: boolean;
 }
 
+/** orderStatus: `status` is "unknownOid" when the exchange has no such order. */
+export interface OrderStatus {
+  status: string;
+  /** `sz` is what is left of `origSz`; the inner status is "open", "filled", "canceled", "...Rejected" and the like. */
+  order?: { order: { oid: number; sz: string; origSz: string }; status: string };
+}
+
 export interface UserFill {
   coin: string;
   px: string;
