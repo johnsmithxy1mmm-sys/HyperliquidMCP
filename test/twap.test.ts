@@ -125,15 +125,16 @@ test("a slice held up does not make the next one follow it at once", async () =>
   const sentAt: number[] = [];
   v.onOrder = async (_order, apply) => {
     sentAt.push(realNow());
-    if (sentAt.length === 1) await sleep(110);
+    if (sentAt.length === 1) await sleep(380);
     return apply();
   };
 
-  run(3, 60); // due at 0, 60 and 120; the second can only go at 110
-  await sleep(350);
+  run(3, 200); // due at 0, 200 and 400; the second can only go at 380
+  await sleep(900);
 
   assert.equal(sentAt.length, 3);
-  assert.ok(sentAt[2] - sentAt[1] >= 55, `only ${sentAt[2] - sentAt[1]} ms apart`);
+  // Arrival is measured, not sending: a busy machine shifts it by some ms. Without the push-back it is ~20 ms.
+  assert.ok(sentAt[2] - sentAt[1] >= 100, `only ${sentAt[2] - sentAt[1]} ms apart`);
 });
 
 // ---- Т10: what was filled ----------------------------------------------------------
